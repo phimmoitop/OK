@@ -22,8 +22,8 @@ jobs:
     env:
       PIXELDRAIN_API_KEY: ${{ secrets.PIXELDRAIN_API_KEY }}
       BILIBILI_COOKIES: ${{ secrets.BILIBILI_COOKIES }}
-      BILI_BASE_DIR: ${{ runner.temp }}/bili-job
-      BILI_VIDEO_DIR: ${{ runner.temp }}/bili-job/video
+      BILI_BASE_DIR: /tmp/bili-job
+      BILI_VIDEO_DIR: /tmp/bili-job/video
 
     steps:
       - name: Validate inputs and secrets
