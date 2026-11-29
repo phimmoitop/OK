@@ -1,0 +1,439 @@
+name: "Bili → RAW"
+
+on:
+  workflow_dispatch:
+    inputs:
+      link:
+        description: "Link"
+        required: true
+        type: string
+      slug:
+        description: "Slug"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  download:
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    env:
+      PIXELDRAIN_API_KEY: ${{ secrets.PIXELDRAIN_API_KEY }}
+      BILIBILI_COOKIES: ${{ secrets.BILIBILI_COOKIES }}
+      BILI_BASE_DIR: ${{ runner.temp }}/bili-job
+      BILI_VIDEO_DIR: ${{ runner.temp }}/bili-job/video
+
+    steps:
+      - name: Validate inputs and secrets
+        env:
+          VIDEO_URL: ${{ inputs.link }}
+          SLUG: ${{ inputs.slug }}
+        run: |
+          set -euo pipefail
+          [[ "$VIDEO_URL" =~ ^https?://([[:alnum:]-]+\.)?bilibili\.com/video/BV[0-9A-Za-z]+ ]] || { echo '::error::Link phải là video Bilibili'; exit 1; }
+          [[ "$SLUG" =~ ^[A-Za-z0-9_-]{1,100}$ ]] || { echo '::error::slug chỉ được chứa A-Z a-z 0-9 _ -'; exit 1; }
+          [[ -n "$PIXELDRAIN_API_KEY" ]] || { echo '::error::Thiếu secret PIXELDRAIN_API_KEY'; exit 1; }
+          [[ -n "$BILIBILI_COOKIES" ]] || { echo '::error::Thiếu secret BILIBILI_COOKIES'; exit 1; }
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v5
+        with:
+          node-version: "20"
+
+      - name: Setup Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+
+      - name: Install media tools and yt-dlp
+        run: |
+          set -eux
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg curl
+          python -m pip install --upgrade pip yt-dlp
+
+      - name: Check Pixeldrain API key
+        run: |
+          set -euo pipefail
+          code=$(curl -sS -o "$RUNNER_TEMP/pd_user.json" -w "%{http_code}" --retry 3 --retry-all-errors -u ":$PIXELDRAIN_API_KEY" https://pixeldrain.com/api/user)
+          [ "$code" = "200" ] || { echo "::error::Pixeldrain API key không hợp lệ hoặc API lỗi (HTTP $code)"; exit 1; }
+          can_upload=$(node -e 'const x=require(process.argv[1]); process.stdout.write(String(x.can_upload ?? true))' "$RUNNER_TEMP/pd_user.json")
+          [ "$can_upload" != "false" ] || { echo '::error::Tài khoản Pixeldrain chưa được phép upload'; exit 1; }
+
+      - name: Download, cut if requested, upload and notify
+        env:
+          VIDEO_URL: ${{ inputs.link }}
+          SLUG: ${{ inputs.slug }}
+        run: |
+          cat > "$RUNNER_TEMP/download.js" <<'NODE_SCRIPT'
+          #!/usr/bin/env node
+          /**
+           * Bilibili download via yt-dlp, then upload to Pixeldrain.
+           * Usage: node download.js "<Bilibili URL>" <slug>
+           * Requires: Node >= 18, yt-dlp, ffprobe, curl.
+           */
+          "use strict";
+          
+          const fs = require("fs");
+          const path = require("path");
+          const { spawn, spawnSync } = require("child_process");
+          
+          const PD_KEY = process.env.PIXELDRAIN_API_KEY || "";
+          const BASE_DIR = process.env.BILI_BASE_DIR || "/www/wwwroot/cp.ssplay.net/BILI";
+          const COOKIE_FILE = path.join(BASE_DIR, "cookie.txt");
+          const VIDEO_DIR = process.env.BILI_VIDEO_DIR || path.join(BASE_DIR, "video");
+          const YTDLP = "yt-dlp";
+          const PROXY = "";
+          const MAX_ATTEMPTS = 50;
+          const MAX_HEIGHT = 1080;
+          const MIN_HEIGHT = 720;
+          
+          const UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36";
+          const log = (m) => console.log(`[${new Date().toISOString().slice(11, 19)}] ${m}`);
+          const die = (m) => { throw new Error(m); };
+          const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+          let ACTIVE_SLUG = "";
+          const suppliedSlug = process.argv[3] || "";
+          if (/^[A-Za-z0-9_-]{1,100}$/.test(suppliedSlug)) ACTIVE_SLUG = suppliedSlug;
+          
+          async function notifyBili(type, slug, pixel = "") {
+            const u = new URL("https://cp.ssplay.net/bili.php");
+            u.searchParams.set("type", type);
+            u.searchParams.set("slug", slug);
+            if (pixel) u.searchParams.set("pixel", pixel);
+            let last = "unknown";
+            for (let attempt = 1; attempt <= 5; attempt++) {
+              try {
+                const r = await fetch(u, { signal: AbortSignal.timeout(15000) });
+                const body = (await r.text()).trim();
+                if (r.ok && body === (type === "raw" ? "OK_RAW" : "OK_ERR")) {
+                  log(`[BILI] callback ${type} thanh cong`);
+                  return;
+                }
+                last = `HTTP ${r.status}: ${body.slice(0, 200)}`;
+              } catch (e) {
+                last = e.message || String(e);
+              }
+              if (attempt < 5) await sleep(attempt * 3000);
+            }
+            throw new Error(`Bili callback ${type} that bai sau 5 lan: ${last}`);
+          }
+          
+          function parseArgs() {
+            const [link, slug] = process.argv.slice(2);
+            if (!link || !slug) die('Cach dung: node download.js "<link bilibili>" <slug>');
+            if (!/^https?:\/\/([\w-]+\.)?bilibili\.com\/video\/BV[0-9A-Za-z]+/.test(link)) die("link phai la video Bilibili");
+            if (!/^[A-Za-z0-9_-]{1,100}$/.test(slug)) die("slug chi duoc chua A-Z a-z 0-9 _ -");
+            const u = new URL(link);
+            const segments = parseSegments(u.searchParams);
+            for (const k of [...u.searchParams.keys()]) if (/^ep\d+-(start|end)$/i.test(k)) u.searchParams.delete(k);
+            u.hash = "";
+            return { url: u.toString(), slug, segments };
+          }
+          
+          function parseTime(value, label) {
+            if (/^\d+(?:\.\d+)?$/.test(value)) return Number(value);
+            const parts = value.split(":");
+            if (parts.length < 2 || parts.length > 3 || parts.some((p) => !/^\d+(?:\.\d+)?$/.test(p))) die(`Thoi gian ${label} khong hop le: ${value}`);
+            const nums = parts.map(Number);
+            if (nums.slice(1).some((n) => n >= 60)) die(`Thoi gian ${label} khong hop le: ${value}`);
+            return nums.length === 3 ? nums[0] * 3600 + nums[1] * 60 + nums[2] : nums[0] * 60 + nums[1];
+          }
+          
+          function parseSegments(params) {
+            const byEpisode = new Map();
+            for (const [key, value] of params) {
+              const m = key.match(/^ep(\d+)-(start|end)$/i);
+              if (!m) continue;
+              const n = Number(m[1]);
+              const part = m[2].toLowerCase();
+              if (!byEpisode.has(n)) byEpisode.set(n, {});
+              byEpisode.get(n)[part] = value;
+            }
+            const result = [...byEpisode.entries()].sort((a, b) => a[0] - b[0]).map(([episode, range]) => {
+              if (!range.start || !range.end) die(`Can ca ep${episode}-start va ep${episode}-end`);
+              const start = parseTime(range.start, `ep${episode}-start`);
+              const end = parseTime(range.end, `ep${episode}-end`);
+              if (end <= start) die(`ep${episode}-end phai lon hon start`);
+              return { episode, start, end };
+            });
+            return result;
+          }
+          
+          function episodeSlug(baseSlug, firstEpisode, episode) {
+            if (episode === firstEpisode) return baseSlug;
+            const m = baseSlug.match(/^(.*?)(\d+)$/);
+            if (!m) die(`Slug ${baseSlug} can ket thuc bang so tap de tao slug tap tiep theo`);
+            return `${m[1]}${Number(m[2]) + (episode - firstEpisode)}`;
+          }
+          
+          function prepareCookies(tmpPath) {
+            const raw = (process.env.BILIBILI_COOKIES || (fs.existsSync(COOKIE_FILE) ? fs.readFileSync(COOKIE_FILE, "utf8") : "")).replace(/^\uFEFF/, "").trim();
+            if (!raw) die("cookie.txt dang trong");
+            const firstLine = raw.split(/\r?\n/, 1)[0].trim();
+            if (firstLine === "# Netscape HTTP Cookie File" || firstLine === "# HTTP Cookie File") {
+              const cookieLines = raw.split(/\r?\n/).filter((line) => line && !line.startsWith("#") || line.startsWith("#HttpOnly_"));
+              if (!cookieLines.length || cookieLines.some((line) => line.split("\t").length < 7)) {
+                die("cookie.txt co header Netscape nhung dong cookie khong dung dinh dang 7 cot");
+              }
+              fs.writeFileSync(tmpPath, raw + "\n", { mode: 0o600 });
+              return;
+            }
+            const lines = ["# Netscape HTTP Cookie File"];
+            for (const item of raw.split(";")) {
+              const i = item.indexOf("=");
+              if (i < 0) continue;
+              const name = item.slice(0, i).trim();
+              const value = item.slice(i + 1).trim();
+              if (/^[A-Za-z0-9_]+$/.test(name) && value) lines.push(`.bilibili.com\tTRUE\t/\tTRUE\t0\t${name}\t${value}`);
+            }
+            if (lines.length === 1) die("cookie.txt khong dung dinh dang");
+            fs.writeFileSync(tmpPath, lines.join("\n") + "\n", { mode: 0o600 });
+          }
+          
+          function run(cmd, args, opts = {}) {
+            return new Promise((resolve) => {
+              const p = spawn(cmd, args, { stdio: "inherit", ...opts });
+              p.on("error", (e) => { console.error(`Khong chay duoc ${cmd}: ${e.message}`); resolve(127); });
+              p.on("close", (code) => resolve(code ?? 1));
+            });
+          }
+          
+          function runYtdlpWithThrottledProgress(args, opts = {}) {
+            return new Promise((resolve) => {
+              const p = spawn(YTDLP, args, { stdio: ["ignore", "pipe", "pipe"], ...opts });
+              const lastProgressAt = { value: 0 };
+              let lastProgress = "";
+              const buffers = new Map([["stdout", ""], ["stderr", ""]]);
+          
+              const printLine = (stream, line) => {
+                if (!line) return;
+                if (/^\[download\]\s+\d+(?:\.\d+)?%/.test(line)) {
+                  lastProgress = line;
+                  const now = Date.now();
+                  if (now - lastProgressAt.value >= 60_000) {
+                    log(line);
+                    lastProgressAt.value = now;
+                  }
+                  return;
+                }
+                (stream === "stderr" ? process.stderr : process.stdout).write(`${line}\n`);
+              };
+          
+              for (const stream of ["stdout", "stderr"]) {
+                p[stream].setEncoding("utf8");
+                p[stream].on("data", (chunk) => {
+                  const pieces = (buffers.get(stream) + chunk).split(/[\r\n]+/);
+                  buffers.set(stream, pieces.pop() || "");
+                  for (const line of pieces) printLine(stream, line);
+                });
+              }
+              p.on("error", (e) => {
+                console.error(`Khong chay duoc ${YTDLP}: ${e.message}`);
+                resolve(127);
+              });
+              p.on("close", (code) => {
+                for (const stream of ["stdout", "stderr"]) printLine(stream, buffers.get(stream));
+                if (lastProgress && Date.now() - lastProgressAt.value >= 60_000) log(lastProgress);
+                resolve(code ?? 1);
+              });
+            });
+          }
+          
+          function checkTools() {
+            for (const [bin, arg] of [[YTDLP, "--version"], ["ffprobe", "-version"], ["ffmpeg", "-version"], ["curl", "--version"]]) {
+              const r = spawnSync(bin, [arg], { stdio: "ignore" });
+              if (r.error || r.status !== 0) die(`Chua cai hoac khong chay duoc: ${bin}`);
+            }
+          }
+          
+          function validVideo(file) {
+            if (!fs.existsSync(file) || fs.statSync(file).size === 0) return false;
+            const r = spawnSync("ffprobe", ["-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", file], { encoding: "utf8" });
+            const d = (r.stdout || "").trim();
+            return r.status === 0 && d !== "" && d !== "N/A" && parseFloat(d) > 0;
+          }
+          
+          function videoHeight(file) {
+            const r = spawnSync("ffprobe", ["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=height", "-of", "csv=p=0", file], { encoding: "utf8" });
+            const height = Number((r.stdout || "").trim().split(/\r?\n/)[0]);
+            return r.status === 0 && Number.isFinite(height) ? height : 0;
+          }
+          
+          function clearPreviousDownloads(dir) {
+            for (const name of fs.readdirSync(dir)) {
+              if (name.startsWith("raw_video")) fs.rmSync(path.join(dir, name), { recursive: true, force: true });
+            }
+          }
+          
+          async function download(url, dir, cookiesTmp) {
+            const outPath = path.join(dir, "raw_video.mp4");
+            const format = `bv*[height>=${MIN_HEIGHT}][height<=${MAX_HEIGHT}]+ba/b[height>=${MIN_HEIGHT}][height<=${MAX_HEIGHT}]`;
+            const common = [
+              "--cookies", cookiesTmp, "--no-playlist", "--continue", "--no-overwrites",
+              "--extractor-retries", "10", "--fragment-retries", "10", "--retries", "0",
+              "--socket-timeout", "30", "--newline", "--no-colors",
+              "--add-header", `User-Agent: ${UA}`,
+              "--add-header", "Referer: https://www.bilibili.com/",
+              "--add-header", "Origin: https://www.bilibili.com",
+              "-f", format,
+              "-S", "res,codec:avc1:h264,ext:mp4:m4a", "--merge-output-format", "mp4", "-o", "raw_video.mp4",
+            ];
+            if (PROXY) common.push("--proxy", PROXY);
+          
+            const probe = spawnSync(YTDLP, ["--cookies", cookiesTmp, "--no-playlist", "--simulate", "--print", "%(format)s | %(resolution)s", "-f", format, "--add-header", `User-Agent: ${UA}`, "--add-header", "Referer: https://www.bilibili.com/", url], { encoding: "utf8" });
+            const selected = (probe.stdout || "").trim().split(/\r?\n/).filter(Boolean).pop();
+            if (probe.status !== 0 || !selected) {
+              die(`Khong tim thay chat luong 720p hoac 1080p (720p-1080p). yt-dlp: ${(probe.stderr || "").trim().slice(-500)}`);
+            }
+            log(`Chat luong se tai: ${selected}`);
+          
+            clearPreviousDownloads(dir);
+            for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+              log(`=== tai video bang yt-dlp: lan ${attempt}/${MAX_ATTEMPTS} ===`);
+              const code = await runYtdlpWithThrottledProgress([...common, url], { cwd: dir });
+              const height = code === 0 && validVideo(outPath) ? videoHeight(outPath) : 0;
+              if (code === 0 && height >= MIN_HEIGHT && height <= MAX_HEIGHT) {
+                log(`Tai xong: ${outPath} | ${height}p (${Math.round(fs.statSync(outPath).size / 1048576)} MB)`);
+                return outPath;
+              }
+              if (code === 0 && height > 0 && (height < MIN_HEIGHT || height > MAX_HEIGHT)) {
+                fs.rmSync(outPath, { force: true });
+                die(`Video tai ve co do phan giai ${height}p, ngoai gioi han ${MIN_HEIGHT}p-${MAX_HEIGHT}p; huy upload.`);
+              }
+              if (fs.existsSync(outPath) && !validVideo(outPath)) fs.rmSync(outPath, { force: true });
+              if (attempt < MAX_ATTEMPTS) {
+                const wait = Math.min(attempt * 8, 60);
+                log(`Lan ${attempt} that bai, giu phan da tai de tai tiep. Cho ${wait}s roi thu lai...`);
+                await sleep(wait * 1000);
+              }
+            }
+            die(`Khong tai duoc video sau ${MAX_ATTEMPTS} lan; kiem tra log yt-dlp.`);
+          }
+          
+          function cutVideo(source, outPath, start, end) {
+            const duration = end - start;
+            log(`Cat ${path.basename(outPath)}: ${start}s -> ${end}s`);
+            const r = spawnSync("ffmpeg", ["-hide_banner", "-loglevel", "error", "-y", "-ss", String(start), "-i", source,
+              "-t", String(duration), "-map", "0:v:0", "-map", "0:a?", "-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
+              "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", outPath], { encoding: "utf8" });
+            if (r.status !== 0 || !validVideo(outPath)) die(`ffmpeg cat video that bai: ${(r.stderr || "").slice(-500)}`);
+            return outPath;
+          }
+          
+          function curlUpload(file, name, tmp) {
+            return new Promise((resolve) => {
+              const args = ["-sS", "-T", file, "-u", `:${PD_KEY}`, "-o", tmp, "-w", "%{http_code}", `https://pixeldrain.com/api/file/${encodeURIComponent(name)}`];
+              const p = spawn("curl", args, { stdio: ["ignore", "pipe", "inherit"] });
+              let out = "";
+              p.stdout.on("data", (d) => { out += d; });
+              p.on("error", () => resolve("000"));
+              p.on("close", () => resolve(out.trim() || "000"));
+            });
+          }
+          
+          async function pdFetchJson(url) {
+            const r = await fetch(url, { headers: { Authorization: "Basic " + Buffer.from(`:${PD_KEY}`).toString("base64") } });
+            const text = await r.text();
+            let json = null;
+            try { json = JSON.parse(text); } catch (_) {}
+            return { status: r.status, json, text };
+          }
+          
+          async function upload(file, name) {
+            const size = fs.statSync(file).size;
+            log(`Upload ${name} = ${Math.round(size / 1048576)} MB`);
+            const tmp = path.join(path.dirname(file), ".pd_resp.json");
+            let id = "";
+            for (let attempt = 1; attempt <= 6; attempt++) {
+              log(`[UP] Pixeldrain lan ${attempt}/6`);
+              fs.rmSync(tmp, { force: true });
+              const code = await curlUpload(file, name, tmp);
+              const body = fs.existsSync(tmp) ? fs.readFileSync(tmp, "utf8") : "";
+              log(`HTTP ${code}: ${body.slice(0, 300)}`);
+              if (code === "200" || code === "201") {
+                try { id = JSON.parse(body).id || ""; } catch (_) {}
+                if (id) break;
+              }
+              if (["401", "403", "413", "422"].includes(code)) die(`Pixeldrain tu choi (HTTP ${code}): ${body.slice(0, 300)}`);
+              if (attempt < 6) await sleep(attempt * 10000);
+            }
+            fs.rmSync(tmp, { force: true });
+            if (!id) die("Upload Pixeldrain that bai sau nhieu lan thu");
+            const info = await pdFetchJson(`https://pixeldrain.com/api/file/${id}/info`);
+            const remote = info.json && info.json.size;
+            log(`Pixeldrain ID=${id} | size=${remote} (local=${size})`);
+            if (Number(remote) !== size) die("Size tren Pixeldrain khong khop file local");
+            return id;
+          }
+          
+          (async () => {
+            const { url, slug, segments } = parseArgs();
+            ACTIVE_SLUG = slug;
+            checkTools();
+            if (!PD_KEY) die("Thieu PIXELDRAIN_API_KEY (GitHub Actions secret)");
+            const user = await pdFetchJson("https://pixeldrain.com/api/user");
+            if (user.status !== 200) die(`Pixeldrain API key sai / khong truy cap duoc (HTTP ${user.status})`);
+            if (user.json && user.json.can_upload === false) die("Tai khoan Pixeldrain chua duoc phep upload");
+            log(`Pixeldrain user: ${user.json && user.json.username}`);
+          
+            const dir = path.join(VIDEO_DIR, slug);
+            fs.mkdirSync(dir, { recursive: true });
+            const cookiesTmp = path.join(dir, ".cookies_tmp.txt");
+            prepareCookies(cookiesTmp);
+            try {
+              log(`Link: ${url}`);
+              log(`Slug: ${slug} | yt-dlp retries: ${MAX_ATTEMPTS}`);
+              const video = await download(url, dir, cookiesTmp);
+              const results = [];
+              if (segments.length) {
+                const firstEpisode = segments[0].episode;
+                for (const segment of segments) {
+                  const episodeSlugValue = episodeSlug(slug, firstEpisode, segment.episode);
+                  const cutPath = path.join(dir, `raw_video_ep${segment.episode}.mp4`);
+                  cutVideo(video, cutPath, segment.start, segment.end);
+                  const id = await upload(cutPath, `${episodeSlugValue}-RAW.mp4`);
+                  await notifyBili("raw", episodeSlugValue, id);
+                  results.push({ slug: episodeSlugValue, id });
+                }
+              } else {
+                const id = await upload(video, `${slug}-RAW.mp4`);
+                await notifyBili("raw", slug, id);
+                results.push({ slug, id });
+              }
+              try {
+                fs.rmSync(dir, { recursive: true, force: true });
+                log(`Da xoa file video: ${dir}`);
+              } catch (e) {
+                log(`Canh bao: khong xoa duoc thu muc tam ${dir}: ${e.message}`);
+              }
+              console.log(`\n================ KET QUA ================\n${results.map(({ slug: s, id }) => `slug : ${s}\nID   : ${id}\nLink : https://pixeldrain.com/u/${id}`).join("\n")}`);
+            } finally {
+              fs.rmSync(cookiesTmp, { force: true });
+            }
+          })().catch(async (e) => {
+            console.error(`LOI: ${e && e.stack ? e.stack : String(e)}`);
+            if (ACTIVE_SLUG) {
+              try {
+                await notifyBili("err", ACTIVE_SLUG);
+              } catch (notifyError) {
+                console.error(`LOI callback ERR: ${notifyError.message || notifyError}`);
+              }
+              try {
+                const failedDir = path.join(VIDEO_DIR, ACTIVE_SLUG);
+                fs.rmSync(failedDir, { recursive: true, force: true });
+                log(`Da xoa thu muc tam sau khi loi: ${failedDir}`);
+              } catch (cleanupError) {
+                console.error(`LOI xoa thu muc tam: ${cleanupError.message || cleanupError}`);
+              }
+            }
+            process.exitCode = 1;
+          });
+          NODE_SCRIPT
+          node "$RUNNER_TEMP/download.js" "$VIDEO_URL" "$SLUG"
+
+      - name: Remove temporary video and cookie files
+        if: always()
+        run: rm -rf "$BILI_BASE_DIR"
