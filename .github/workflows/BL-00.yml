@@ -1038,8 +1038,11 @@ jobs:
           W_SMALL = 1000
           N_MIN, N_MAX = 32, 48
           SUPPORT_RATIO = 0.50
-          GRAD_MIN = 18.0
-          GRAD_REF_K = 1.8
+          # Logo goc thuong nho/mem hon noi dung chinh sau khi nen video.
+          # Nguong cu (1.8 * p99 o giua khung) qua cao voi watermark mo,
+          # khien pixel logo khong bao gio duoc tinh phieu du dang co mat o moi frame.
+          GRAD_MIN = 8.0
+          GRAD_REF_K = 0.65
           CORNER_W, CORNER_H = 0.28, 0.24
           MAX_REGIONS = 4
 
@@ -1157,7 +1160,8 @@ jobs:
                   return []
               required = max(6, int(math.ceil(valid * SUPPORT_RATIO)))
               log(f"[STATIC-OVERLAY] {width}x{height}, lay {valid}/{n} frame; pixel phai on dinh "
-                  f"trong >= {required} frame ({SUPPORT_RATIO:.0%})")
+                  f"trong >= {required} frame ({SUPPORT_RATIO:.0%}); gradient threshold "
+                  f"max({GRAD_MIN:.1f}, {GRAD_REF_K:.2f} * center-p99)")
 
               regions = []
               for name, (x1, y1, x2, y2) in corner_zones.items():
