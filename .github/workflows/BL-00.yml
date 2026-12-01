@@ -196,6 +196,7 @@ jobs:
           FAST_STRIP_MAX_RATIO = 0.22   # crop cao hon nguong nay thi fallback sang det+rec
           FAST_MIN_SCORE = 0.50    # FAST: diem toi thieu de giu ket qua
           BLUR_H_K = 1.15           # chieu cao vung blur = text_height * K (+ do dao dong cuc bo)
+          BLUR_MAX_HEIGHT = 150     # gioi han chieu cao vung blur (pixel)
           BLUR_RANGE_K = 0.5       # gom neo vao 1 doan blur khi cy dao dong <= K * th
           BLUR_MIN_GROUP = 2       # doan blur it hon N neo thi gop vao doan ben canh
           TH_MAX_RATIO = 0.12      # chieu cao chu > ty le nay cua video -> bo neo (do hong)
@@ -527,23 +528,35 @@ jobs:
                           continue
                   merged.append(g)
               return merged
-          def make_blur(seg, width, height, span=0.0):
-              """Vung blur cao = th*K + do dao dong cuc bo (span), tam tai center_y."""
+          def make_blur(seg, width, height, blur_height=None):
+              """Vung blur co chieu cao co dinh, vi tri dich theo center_y."""
               th = seg["height"]
-              bh = max(24, int(math.ceil((th * BLUR_H_K + span) / 2.0) * 2))
-              bh = min(bh, int(height * .18) // 2 * 2)
-              top = max(0, int(seg["center_y"] - bh / 2.0))
-              bot = min(height, int(math.ceil(seg["center_y"] + bh / 2.0)))
+              bh = int(blur_height if blur_height is not None else min(BLUR_MAX_HEIGHT, max(24, th * BLUR_H_K)))
+              bh = max(2, min(BLUR_MAX_HEIGHT, bh, height))
+              bh = max(2, bh // 2 * 2)
+              top = max(0, int(math.floor(seg["center_y"] - bh / 2.0)))
               y = top // 2 * 2
-              h = max(2, (bot - y) // 2 * 2)
+              h = max(2, min(bh, height - y) // 2 * 2)
               bw = max(2, int(width * .80) // 2 * 2)
               bx = (width - bw) // 2
               return {"x": bx, "y": y, "width": bw, "height": h, "width_ratio": .80,
                       "center_y": int(round(seg["center_y"]))}
           def build_blur_segments(real, segs, width, height):
               """Chia moi doan vi tri lon thanh cac doan blur nho theo neo:
-              blur chi cao bang vung dao dong cuc bo, doan nao sub thap thi blur dich xuong."""
+              chieu cao blur co dinh; vi tri dich theo day sub cua tung doan."""
               out = []
+              # Chon day sub pho bien nhat tren toan video lam moc. Nhung neo lech vi tri
+              # chi lam dich vung blur, khong lam thay doi chieu cao cua vung.
+              bottoms = [a["cy"] + a["th"] / 2.0 for a in real]
+              bottom_bins = {}
+              for b in bottoms:
+                  key = int(round(b / 10.0))
+                  bottom_bins[key] = bottom_bins.get(key, 0) + 1
+              dominant_bottom_bin = max(bottom_bins, key=bottom_bins.get)
+              dominant_bottom = float(np.median([b for b in bottoms if int(round(b / 10.0)) == dominant_bottom_bin]))
+              fixed_blur_height = int(min(BLUR_MAX_HEIGHT, max(24, round(float(np.median([a["th"] for a in real])) * BLUR_H_K))))
+              fixed_blur_height = max(2, fixed_blur_height // 2 * 2)
+              log(f"[BLUR] day sub pho bien nhat={dominant_bottom:.0f}px | chieu cao co dinh={fixed_blur_height}px")
               for s in segs:
                   an = sorted([a for a in real if s["t_start"] <= a["t_mid"] < s["t_end"]],
                               key=lambda a: a["t_mid"])
@@ -583,11 +596,15 @@ jobs:
                       cys = [a["cy"] for a in g]
                       lo, hi = min(cys), max(cys)
                       th = float(np.median([a["th"] for a in g]))
-                      seg = {"center_y": (lo + hi) / 2.0, "height": th}
+                      # Neo dich len/xuong theo day box OCR; day pho bien nhat lam moc.
+                      # Vung blur giu cung chieu cao cho tat ca cac nhom.
+                      group_bottom = float(np.median([a["cy"] + a["th"] / 2.0 for a in g]))
+                      center_y = dominant_bottom - fixed_blur_height / 2.0 + (group_bottom - dominant_bottom)
+                      seg = {"center_y": center_y, "height": th}
                       out.append({"t_start": round(t0, 3), "t_end": round(t1, 3),
-                                  "center_y": int(round(seg["center_y"])), "height": int(round(th)),
+                                  "center_y": int(round(seg["center_y"])), "height": fixed_blur_height,
                                   "cy_lo": int(round(lo)), "cy_hi": int(round(hi)),
-                                  "anchors": len(g), "blur": make_blur(seg, width, height, span=hi - lo)})
+                                  "anchors": len(g), "blur": make_blur(seg, width, height, blur_height=fixed_blur_height)})
               log(f"[BLUR] {len(out)} doan blur (tu {len(segs)} doan vi tri)")
               return out
           # ------------------------------------------------------------
@@ -1196,7 +1213,7 @@ jobs:
                       return density, int(support.sum())
                   bx1, by1, bx2, by2 = max(boxes, key=score)
                   bw, bh = bx2 - bx1, by2 - by1
-                  pad_x, pad_y = max(2, int(math.ceil(bw * .035))), max(2, int(math.ceil(bh * .08)))
+                  pad_x, pad_y = max(2, int(math.ceil(bw * .035))), max(3, int(math.ceil(bh * .12)))
                   ax1, ay1 = max(0, bx1 - pad_x), max(0, by1 - pad_y)
                   ax2, ay2 = min(x2 - x1, bx2 + pad_x), min(y2 - y1, by2 + pad_y)
                   # Convert coordinates from corner-local to scaled full-frame coordinates.
