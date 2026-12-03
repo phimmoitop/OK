@@ -325,6 +325,19 @@ jobs:
             }
             return found;
           }
+
+          function listFiles(directory, root = directory, found = []) {
+            for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
+              const file = path.join(directory, entry.name);
+              if (entry.isDirectory()) listFiles(file, root, found);
+              else if (entry.isFile()) {
+                let size = 0;
+                try { size = fs.statSync(file).size; } catch (_) {}
+                found.push(`${path.relative(root, file)} (${(size / 1048576).toFixed(1)} MB)`);
+              }
+            }
+            return found;
+          }
           
           function clearPreviousDownloads(dir) {
             for (const name of fs.readdirSync(dir)) {
@@ -353,14 +366,22 @@ jobs:
             log(`BBDownT thấy chất lượng phù hợp: ${qualities.join(", ")}; ưu tiên 1080p, dự phòng 720p.`);
             const code = await runBBDownTWithProgress([...common, "--hide-streams", url], dir);
             if (code !== 0) die(`BBDownT kết thúc với exit code ${code}; file tạm giữ tại ${dir}`);
-            const valid = findMp4Files(dir)
-              .map((file) => ({ file, valid: validVideo(file), height: videoHeight(file) }))
-              .filter((item) => item.valid && (item.height === 720 || item.height === 1080));
-            if (valid.length !== 1) {
-              die(`Cần đúng một MP4 hoàn chỉnh 720p/1080p; tìm thấy ${valid.length}. Thư mục: ${dir}`);
+            const mp4Files = findMp4Files(dir);
+            const playable = mp4Files
+              .map((file) => ({ file, valid: validVideo(file), height: videoHeight(file), size: fs.statSync(file).size }))
+              .filter((item) => item.valid && item.height > 0);
+            const namedOutput = playable.filter((item) => path.basename(item.file).toLowerCase() === "raw_video.mp4");
+            const candidates = namedOutput.length ? namedOutput : playable;
+            if (candidates.length !== 1) {
+              const details = playable.map((item) => `${path.relative(dir, item.file)}: ${item.height}p, ${(item.size / 1048576).toFixed(1)} MB`).join("; ") || "không có MP4 đọc được bằng ffprobe";
+              const files = listFiles(dir).slice(0, 30).join("; ") || "thư mục rỗng";
+              die(`BBDownT đã kết thúc nhưng không tìm được duy nhất một MP4 dùng được. MP4=${mp4Files.length}, hợp lệ=${playable.length}; ${details}. File trong thư mục: ${files}`);
             }
-            fs.renameSync(valid[0].file, outPath);
-            log(`Tải xong bằng BBDownT: ${outPath} | ${valid[0].height}p | ${Math.round(fs.statSync(outPath).size / 1048576)} MB`);
+            if (candidates[0].height !== 720 && candidates[0].height !== 1080) {
+              log(`Cảnh báo: BBDownT trả video ${candidates[0].height}p dù ưu tiên 1080p/720p.`);
+            }
+            fs.renameSync(candidates[0].file, outPath);
+            log(`Tải xong bằng BBDownT: ${outPath} | ${candidates[0].height}p | ${Math.round(fs.statSync(outPath).size / 1048576)} MB`);
             return outPath;
           }
 
