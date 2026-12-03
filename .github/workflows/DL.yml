@@ -42,17 +42,19 @@ jobs:
         with:
           node-version: "20"
 
-      - name: Setup Python
-        uses: actions/setup-python@v6
-        with:
-          python-version: "3.11"
-
-      - name: Install media tools and yt-dlp
+      - name: Install media tools and BBDownT
+        env:
+          BBDOWNT_VERSION: v2.2.2
         run: |
           set -eux
           sudo apt-get update
           sudo apt-get install -y ffmpeg curl
-          python -m pip install --upgrade pip yt-dlp
+          curl -fL --retry 3 --connect-timeout 20 \
+            "https://github.com/LOVAHE/BBDownT/releases/download/${BBDOWNT_VERSION}/BBDownT_linux-x64" \
+            -o "$RUNNER_TEMP/BBDownT"
+          chmod 700 "$RUNNER_TEMP/BBDownT"
+          "$RUNNER_TEMP/BBDownT" --version
+          echo "BBDOWNT_BIN=$RUNNER_TEMP/BBDownT" >> "$GITHUB_ENV"
 
       - name: Check Pixeldrain API key
         run: |
@@ -70,9 +72,9 @@ jobs:
           cat > "$RUNNER_TEMP/download.js" <<'NODE_SCRIPT'
           #!/usr/bin/env node
           /**
-           * Bilibili download via yt-dlp, then upload to Pixeldrain.
+           * Bilibili download via BBDownT, then upload to Pixeldrain.
            * Usage: node download.js "<Bilibili URL>" <slug>
-           * Requires: Node >= 18, yt-dlp, ffprobe, curl.
+           * Requires: Node >= 18, BBDownT, ffprobe, curl.
            */
           "use strict";
           
@@ -84,13 +86,11 @@ jobs:
           const BASE_DIR = process.env.BILI_BASE_DIR || "/www/wwwroot/cp.ssplay.net/BILI";
           const COOKIE_FILE = path.join(BASE_DIR, "cookie.txt");
           const VIDEO_DIR = process.env.BILI_VIDEO_DIR || path.join(BASE_DIR, "video");
-          const YTDLP = "yt-dlp";
-          const PROXY = "";
-          const MAX_ATTEMPTS = 50;
+          const BBDOWNT = process.env.BBDOWNT_BIN || path.join(process.env.RUNNER_TEMP || "/tmp", "BBDownT");
+          const BBDOWNT_VERSION = "2.2.2";
           const MAX_HEIGHT = 1080;
           const MIN_HEIGHT = 720;
           
-          const UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36";
           const log = (m) => console.log(`[${new Date().toISOString().slice(11, 19)}] ${m}`);
           const die = (m) => { throw new Error(m); };
           const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -172,25 +172,21 @@ jobs:
           function prepareCookies(tmpPath) {
             const raw = (process.env.BILIBILI_COOKIES || (fs.existsSync(COOKIE_FILE) ? fs.readFileSync(COOKIE_FILE, "utf8") : "")).replace(/^\uFEFF/, "").trim();
             if (!raw) die("cookie.txt dang trong");
-            const firstLine = raw.split(/\r?\n/, 1)[0].trim();
-            if (firstLine === "# Netscape HTTP Cookie File" || firstLine === "# HTTP Cookie File") {
-              const cookieLines = raw.split(/\r?\n/).filter((line) => line && !line.startsWith("#") || line.startsWith("#HttpOnly_"));
-              if (!cookieLines.length || cookieLines.some((line) => line.split("\t").length < 7)) {
-                die("cookie.txt co header Netscape nhung dong cookie khong dung dinh dang 7 cot");
+            let cookieHeader = raw;
+            const lines = raw.split(/\r?\n/);
+            if (["# Netscape HTTP Cookie File", "# HTTP Cookie File"].includes(lines[0].trim())) {
+              const cookies = new Map();
+              for (const line of lines) {
+                if (!line || line.startsWith("#") && !line.startsWith("#HttpOnly_")) continue;
+                const fields = line.replace(/^#HttpOnly_/, "").split("\t");
+                if (fields.length < 7 || !/\.?bilibili\.com$/i.test(fields[0])) continue;
+                if (fields[5] && fields[6]) cookies.set(fields[5], fields[6]);
               }
-              fs.writeFileSync(tmpPath, raw + "\n", { mode: 0o600 });
-              return;
+              if (!cookies.has("SESSDATA")) die("cookie.txt khong co SESSDATA thuoc bilibili.com");
+              cookieHeader = [...cookies].map(([name, value]) => `${name}=${value}`).join("; ");
             }
-            const lines = ["# Netscape HTTP Cookie File"];
-            for (const item of raw.split(";")) {
-              const i = item.indexOf("=");
-              if (i < 0) continue;
-              const name = item.slice(0, i).trim();
-              const value = item.slice(i + 1).trim();
-              if (/^[A-Za-z0-9_]+$/.test(name) && value) lines.push(`.bilibili.com\tTRUE\t/\tTRUE\t0\t${name}\t${value}`);
-            }
-            if (lines.length === 1) die("cookie.txt khong dung dinh dang");
-            fs.writeFileSync(tmpPath, lines.join("\n") + "\n", { mode: 0o600 });
+            if (!/\bSESSDATA=/.test(cookieHeader)) die("Khong doc duoc SESSDATA tu BILIBILI_COOKIES");
+            fs.writeFileSync(tmpPath, `--cookie\n${cookieHeader}\n`, { mode: 0o600 });
           }
           
           function run(cmd, args, opts = {}) {
@@ -201,49 +197,8 @@ jobs:
             });
           }
           
-          function runYtdlpWithThrottledProgress(args, opts = {}) {
-            return new Promise((resolve) => {
-              const p = spawn(YTDLP, args, { stdio: ["ignore", "pipe", "pipe"], ...opts });
-              const lastProgressAt = { value: 0 };
-              let lastProgress = "";
-              const buffers = new Map([["stdout", ""], ["stderr", ""]]);
-          
-              const printLine = (stream, line) => {
-                if (!line) return;
-                if (/^\[download\]\s+\d+(?:\.\d+)?%/.test(line)) {
-                  lastProgress = line;
-                  const now = Date.now();
-                  if (now - lastProgressAt.value >= 60_000) {
-                    log(line);
-                    lastProgressAt.value = now;
-                  }
-                  return;
-                }
-                (stream === "stderr" ? process.stderr : process.stdout).write(`${line}\n`);
-              };
-          
-              for (const stream of ["stdout", "stderr"]) {
-                p[stream].setEncoding("utf8");
-                p[stream].on("data", (chunk) => {
-                  const pieces = (buffers.get(stream) + chunk).split(/[\r\n]+/);
-                  buffers.set(stream, pieces.pop() || "");
-                  for (const line of pieces) printLine(stream, line);
-                });
-              }
-              p.on("error", (e) => {
-                console.error(`Khong chay duoc ${YTDLP}: ${e.message}`);
-                resolve(127);
-              });
-              p.on("close", (code) => {
-                for (const stream of ["stdout", "stderr"]) printLine(stream, buffers.get(stream));
-                if (lastProgress && Date.now() - lastProgressAt.value >= 60_000) log(lastProgress);
-                resolve(code ?? 1);
-              });
-            });
-          }
-          
           function checkTools() {
-            for (const [bin, arg] of [[YTDLP, "--version"], ["ffprobe", "-version"], ["ffmpeg", "-version"], ["curl", "--version"]]) {
+            for (const [bin, arg] of [[BBDOWNT, "--version"], ["ffprobe", "-version"], ["ffmpeg", "-version"], ["curl", "--version"]]) {
               const r = spawnSync(bin, [arg], { stdio: "ignore" });
               if (r.error || r.status !== 0) die(`Chua cai hoac khong chay duoc: ${bin}`);
             }
@@ -261,6 +216,15 @@ jobs:
             const height = Number((r.stdout || "").trim().split(/\r?\n/)[0]);
             return r.status === 0 && Number.isFinite(height) ? height : 0;
           }
+
+          function findMp4Files(directory, found = []) {
+            for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
+              const file = path.join(directory, entry.name);
+              if (entry.isDirectory()) findMp4Files(file, found);
+              else if (entry.isFile() && /\.mp4$/i.test(entry.name) && !entry.name.includes(".partial")) found.push(file);
+            }
+            return found;
+          }
           
           function clearPreviousDownloads(dir) {
             for (const name of fs.readdirSync(dir)) {
@@ -270,47 +234,34 @@ jobs:
           
           async function download(url, dir, cookiesTmp) {
             const outPath = path.join(dir, "raw_video.mp4");
-            const format = `bv*[height>=${MIN_HEIGHT}][height<=${MAX_HEIGHT}]+ba/b[height>=${MIN_HEIGHT}][height<=${MAX_HEIGHT}]`;
-            const common = [
-              "--cookies", cookiesTmp, "--no-playlist", "--continue", "--no-overwrites",
-              "--extractor-retries", "10", "--fragment-retries", "10", "--retries", "0",
-              "--socket-timeout", "30", "--newline", "--no-colors",
-              "--add-header", `User-Agent: ${UA}`,
-              "--add-header", "Referer: https://www.bilibili.com/",
-              "--add-header", "Origin: https://www.bilibili.com",
-              "-f", format,
-              "-S", "res,codec:avc1:h264,ext:mp4:m4a", "--merge-output-format", "mp4", "-o", "raw_video.mp4",
-            ];
-            if (PROXY) common.push("--proxy", PROXY);
-          
-            const probe = spawnSync(YTDLP, ["--cookies", cookiesTmp, "--no-playlist", "--simulate", "--print", "%(format)s | %(resolution)s", "-f", format, "--add-header", `User-Agent: ${UA}`, "--add-header", "Referer: https://www.bilibili.com/", url], { encoding: "utf8" });
-            const selected = (probe.stdout || "").trim().split(/\r?\n/).filter(Boolean).pop();
-            if (probe.status !== 0 || !selected) {
-              die(`Khong tim thay chat luong 720p hoac 1080p (720p-1080p). yt-dlp: ${(probe.stderr || "").trim().slice(-500)}`);
-            }
-            log(`Chat luong se tai: ${selected}`);
-          
             clearPreviousDownloads(dir);
-            for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
-              log(`=== tai video bang yt-dlp: lan ${attempt}/${MAX_ATTEMPTS} ===`);
-              const code = await runYtdlpWithThrottledProgress([...common, url], { cwd: dir });
-              const height = code === 0 && validVideo(outPath) ? videoHeight(outPath) : 0;
-              if (code === 0 && height >= MIN_HEIGHT && height <= MAX_HEIGHT) {
-                log(`Tai xong: ${outPath} | ${height}p (${Math.round(fs.statSync(outPath).size / 1048576)} MB)`);
-                return outPath;
-              }
-              if (code === 0 && height > 0 && (height < MIN_HEIGHT || height > MAX_HEIGHT)) {
-                fs.rmSync(outPath, { force: true });
-                die(`Video tai ve co do phan giai ${height}p, ngoai gioi han ${MIN_HEIGHT}p-${MAX_HEIGHT}p; huy upload.`);
-              }
-              if (fs.existsSync(outPath) && !validVideo(outPath)) fs.rmSync(outPath, { force: true });
-              if (attempt < MAX_ATTEMPTS) {
-                const wait = Math.min(attempt * 8, 60);
-                log(`Lan ${attempt} that bai, giu phan da tai de tai tiep. Cho ${wait}s roi thu lai...`);
-                await sleep(wait * 1000);
-              }
+            const page = Number(new URL(url).searchParams.get("p") || 1);
+            const common = [
+              "--config-file", cookiesTmp,
+              "--force-http", "--skip-subtitle", "--skip-cover", "--skip-ai",
+              "--select-page", String(Number.isSafeInteger(page) && page > 0 ? page : 1),
+              "--file-pattern", "raw_video",
+              "--dfn-priority", "1080P 高码率,1080P 高清,720P 高清,720P 准高清",
+              "--work-dir", dir,
+            ];
+            const probe = spawnSync(BBDOWNT, [...common, "--only-show-info", url], { encoding: "utf8", cwd: BASE_DIR });
+            const infoOutput = `${probe.stdout || ""}\n${probe.stderr || ""}`;
+            const qualities = [...new Set([...infoOutput.matchAll(/\[(1080P|720P)[^\]]*\]/g)].map((match) => match[1]))];
+            if (probe.status !== 0 || !qualities.length) {
+              die(`BBDownT không thấy chất lượng 720p/1080p hoặc không đọc được cookie: ${infoOutput.slice(-700)}`);
             }
-            die(`Khong tai duoc video sau ${MAX_ATTEMPTS} lan; kiem tra log yt-dlp.`);
+            log(`BBDownT thấy chất lượng phù hợp: ${qualities.join(", ")}; ưu tiên 1080p, dự phòng 720p.`);
+            const code = await run(BBDOWNT, [...common, "--hide-streams", url], { cwd: BASE_DIR });
+            if (code !== 0) die(`BBDownT kết thúc với exit code ${code}; file tạm giữ tại ${dir}`);
+            const valid = findMp4Files(dir)
+              .map((file) => ({ file, valid: validVideo(file), height: videoHeight(file) }))
+              .filter((item) => item.valid && (item.height === 720 || item.height === 1080));
+            if (valid.length !== 1) {
+              die(`Cần đúng một MP4 hoàn chỉnh 720p/1080p; tìm thấy ${valid.length}. Thư mục: ${dir}`);
+            }
+            fs.renameSync(valid[0].file, outPath);
+            log(`Tải xong bằng BBDownT: ${outPath} | ${valid[0].height}p | ${Math.round(fs.statSync(outPath).size / 1048576)} MB`);
+            return outPath;
           }
           
           function cutVideo(source, outPath, start, end) {
@@ -385,7 +336,7 @@ jobs:
             prepareCookies(cookiesTmp);
             try {
               log(`Link: ${url}`);
-              log(`Slug: ${slug} | yt-dlp retries: ${MAX_ATTEMPTS}`);
+              log(`Slug: ${slug} | BBDownT ${BBDOWNT_VERSION}`);
               const video = await download(url, dir, cookiesTmp);
               const results = [];
               if (segments.length) {
