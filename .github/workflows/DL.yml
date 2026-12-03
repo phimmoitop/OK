@@ -424,8 +424,7 @@ jobs:
             const duration = end - start;
             log(`Cat ${path.basename(outPath)}: ${start}s -> ${end}s`);
             const r = spawnSync("ffmpeg", ["-hide_banner", "-loglevel", "error", "-y", "-ss", String(start), "-i", source,
-              "-t", String(duration), "-map", "0:v:0", "-map", "0:a?", "-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
-              "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", outPath], { encoding: "utf8" });
+              "-t", String(duration), "-map", "0:v:0", "-map", "0:a?", "-c", "copy", "-movflags", "+faststart", outPath], { encoding: "utf8" });
             if (r.status !== 0 || !validVideo(outPath)) die(`ffmpeg cat video that bai: ${(r.stderr || "").slice(-500)}`);
             return outPath;
           }
