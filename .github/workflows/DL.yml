@@ -196,6 +196,99 @@ jobs:
               p.on("close", (code) => resolve(code ?? 1));
             });
           }
+
+          function downloadedMediaBytes(dir) {
+            let total = 0;
+            for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+              const file = path.join(dir, entry.name);
+              if (entry.isDirectory()) total += downloadedMediaBytes(file);
+              else if (entry.isFile() && /\.(mp4|m4a|m4s|flv|aac|mp3|part|download)$/i.test(entry.name)) {
+                try { total += fs.statSync(file).size; } catch (_) {}
+              }
+            }
+            return total;
+          }
+
+          function parseSizeBytes(text) {
+            const match = text.match(/\[~\s*([\d.,]+)\s*(bytes|KB|MB|GB)\]/i);
+            if (!match) return 0;
+            const value = Number(match[1].replace(/,/g, ""));
+            const unit = match[2].toLowerCase();
+            const multiplier = unit === "gb" ? 1024 ** 3 : unit === "mb" ? 1024 ** 2 : unit === "kb" ? 1024 : 1;
+            return Number.isFinite(value) ? value * multiplier : 0;
+          }
+
+          function runBBDownTWithProgress(args, dir) {
+            return new Promise((resolve) => {
+              const child = spawn(BBDOWNT, args, { cwd: BASE_DIR, stdio: ["ignore", "pipe", "pipe"] });
+              const buffers = { stdout: "", stderr: "" };
+              let selectedTracks = false;
+              let expectedBytes = 0;
+              let downloadStarted = false;
+              let lastLogAt = Date.now();
+              let lastBytes = downloadedMediaBytes(dir);
+              let lastSampleAt = lastLogAt;
+              let finished = false;
+
+              const printLine = (stream, rawLine) => {
+                const line = rawLine.replace(/\u001b\[[0-9;]*m/g, "").trim();
+                if (!line) return;
+                if (/已选择的流/.test(line)) selectedTracks = true;
+                else if (selectedTracks) {
+                  const size = parseSizeBytes(line);
+                  if (size > 0) expectedBytes += size;
+                  if (/开始下载P\d+视频|开始下载P\d+音频/.test(line)) {
+                    downloadStarted = true;
+                    lastLogAt = Date.now();
+                    lastSampleAt = lastLogAt;
+                    lastBytes = downloadedMediaBytes(dir);
+                    selectedTracks = false;
+                  }
+                }
+                if (/开始合并音视频|清理临时文件/.test(line)) downloadStarted = false;
+                (stream === "stderr" ? process.stderr : process.stdout).write(`${line}\n`);
+              };
+
+              for (const stream of ["stdout", "stderr"]) {
+                child[stream].setEncoding("utf8");
+                child[stream].on("data", (chunk) => {
+                  const pieces = (buffers[stream] + chunk).split(/[\r\n]+/);
+                  buffers[stream] = pieces.pop() || "";
+                  for (const line of pieces) printLine(stream, line);
+                });
+              }
+
+              const timer = setInterval(() => {
+                const now = Date.now();
+                if (!downloadStarted || now - lastLogAt < 60_000) return;
+                const bytes = downloadedMediaBytes(dir);
+                const elapsed = Math.max(1, (now - lastSampleAt) / 1000);
+                const speed = Math.max(0, bytes - lastBytes) / elapsed;
+                const downloadedMb = bytes / 1048576;
+                const speedMb = speed / 1048576;
+                const percent = expectedBytes > 0 ? Math.min(100, bytes / expectedBytes * 100) : 0;
+                const totalText = expectedBytes > 0 ? `~${(expectedBytes / 1048576).toFixed(1)} MB` : "chưa rõ";
+                const percentText = expectedBytes > 0 ? `${percent.toFixed(1)}% (ước tính)` : "--";
+                log(`[DL] ${percentText} | ${downloadedMb.toFixed(1)} / ${totalText} | ${speedMb.toFixed(2)} MB/s`);
+                lastBytes = bytes;
+                lastSampleAt = now;
+                lastLogAt = now;
+              }, 1000);
+
+              const finish = (code) => {
+                if (finished) return;
+                finished = true;
+                clearInterval(timer);
+                for (const stream of ["stdout", "stderr"]) printLine(stream, buffers[stream]);
+                resolve(code);
+              };
+              child.on("error", (error) => {
+                console.error(`Khong chay duoc ${BBDOWNT}: ${error.message}`);
+                finish(127);
+              });
+              child.on("close", (code) => finish(code ?? 1));
+            });
+          }
           
           function checkTools() {
             for (const [bin, arg] of [[BBDOWNT, "--version"], ["ffprobe", "-version"], ["ffmpeg", "-version"], ["curl", "--version"]]) {
@@ -251,7 +344,7 @@ jobs:
               die(`BBDownT không thấy chất lượng 720p/1080p hoặc không đọc được cookie: ${infoOutput.slice(-700)}`);
             }
             log(`BBDownT thấy chất lượng phù hợp: ${qualities.join(", ")}; ưu tiên 1080p, dự phòng 720p.`);
-            const code = await run(BBDOWNT, [...common, "--hide-streams", url], { cwd: BASE_DIR });
+            const code = await runBBDownTWithProgress([...common, "--hide-streams", url], dir);
             if (code !== 0) die(`BBDownT kết thúc với exit code ${code}; file tạm giữ tại ${dir}`);
             const valid = findMp4Files(dir)
               .map((file) => ({ file, valid: validVideo(file), height: videoHeight(file) }))
