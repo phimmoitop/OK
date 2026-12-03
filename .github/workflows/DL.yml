@@ -127,10 +127,17 @@ jobs:
             if (!/^https?:\/\/([\w-]+\.)?bilibili\.com\/video\/BV[0-9A-Za-z]+/.test(link)) die("link phai la video Bilibili");
             if (!/^[A-Za-z0-9_-]{1,100}$/.test(slug)) die("slug chi duoc chua A-Z a-z 0-9 _ -");
             const u = new URL(link);
+            const rawPages = u.searchParams.get("p");
+            const pages = rawPages
+              ? rawPages.trim().split(/[+\s]+/).map((value) => Number(value))
+              : [1];
+            if (!pages.length || pages.some((page) => !Number.isSafeInteger(page) || page < 1)) {
+              die("Tham số p phải là số trang hợp lệ, hoặc danh sách trang phân cách bằng dấu + (ví dụ p=9+10)");
+            }
             const segments = parseSegments(u.searchParams);
             for (const k of [...u.searchParams.keys()]) if (/^ep\d+-(start|end)$/i.test(k)) u.searchParams.delete(k);
             u.hash = "";
-            return { url: u.toString(), slug, segments };
+            return { url: u.toString(), slug, segments, pages };
           }
           
           function parseTime(value, label) {
@@ -325,14 +332,14 @@ jobs:
             }
           }
           
-          async function download(url, dir, cookiesTmp) {
+          async function download(url, dir, cookiesTmp, page) {
             const outPath = path.join(dir, "raw_video.mp4");
+            fs.mkdirSync(dir, { recursive: true });
             clearPreviousDownloads(dir);
-            const page = Number(new URL(url).searchParams.get("p") || 1);
             const common = [
               "--config-file", cookiesTmp,
               "--force-http", "--skip-subtitle", "--skip-cover", "--skip-ai",
-              "--select-page", String(Number.isSafeInteger(page) && page > 0 ? page : 1),
+              "--select-page", String(page),
               "--file-pattern", "raw_video",
               "--dfn-priority", "1080P 高码率,1080P 高清,720P 高清,720P 准高清",
               "--work-dir", dir,
@@ -355,6 +362,41 @@ jobs:
             fs.renameSync(valid[0].file, outPath);
             log(`Tải xong bằng BBDownT: ${outPath} | ${valid[0].height}p | ${Math.round(fs.statSync(outPath).size / 1048576)} MB`);
             return outPath;
+          }
+
+          function getVideoDuration(file) {
+            const r = spawnSync("ffprobe", ["-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", file], { encoding: "utf8" });
+            const duration = Number((r.stdout || "").trim());
+            return r.status === 0 && Number.isFinite(duration) ? duration : 0;
+          }
+
+          function joinVideos(files, output, workDir, pages) {
+            if (files.length < 2) return files[0];
+            const expectedDuration = files.reduce((total, file) => total + getVideoDuration(file), 0);
+            const concatList = path.join(workDir, ".concat-list.txt");
+            const listText = files.map((file) => `file '${file.replace(/'/g, "'\\''")}'`).join("\n") + "\n";
+            fs.writeFileSync(concatList, listText, { mode: 0o600 });
+            log(`Ghép ${files.length} video theo thứ tự trang: ${pages.join(" → ")}`);
+
+            const copyArgs = ["-hide_banner", "-loglevel", "error", "-y", "-f", "concat", "-safe", "0", "-i", concatList, "-c", "copy", "-movflags", "+faststart", output];
+            let result = spawnSync("ffmpeg", copyArgs, { encoding: "utf8" });
+            let actualDuration = validVideo(output) ? getVideoDuration(output) : 0;
+            if (result.status !== 0 || !actualDuration || actualDuration < expectedDuration - Math.max(2, files.length)) {
+              fs.rmSync(output, { force: true });
+              log("Ghép không thể stream-copy ổn định; chuyển sang mã hóa lại để khớp các đoạn video.");
+              result = spawnSync("ffmpeg", [
+                "-hide_banner", "-loglevel", "error", "-y", "-f", "concat", "-safe", "0", "-i", concatList,
+                "-map", "0:v:0", "-map", "0:a?", "-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
+                "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", output,
+              ], { encoding: "utf8" });
+              actualDuration = validVideo(output) ? getVideoDuration(output) : 0;
+            }
+            fs.rmSync(concatList, { force: true });
+            if (result.status !== 0 || !actualDuration || actualDuration < expectedDuration - Math.max(2, files.length)) {
+              die(`ffmpeg ghép video thất bại: ${(result.stderr || "").slice(-500)}`);
+            }
+            log(`Đã ghép xong ${files.length} trang | ${Math.round(actualDuration)} giây | ${(fs.statSync(output).size / 1048576).toFixed(1)} MB`);
+            return output;
           }
           
           function cutVideo(source, outPath, start, end) {
@@ -414,7 +456,7 @@ jobs:
           }
           
           (async () => {
-            const { url, slug, segments } = parseArgs();
+            const { url, slug, segments, pages } = parseArgs();
             ACTIVE_SLUG = slug;
             checkTools();
             if (!PD_KEY) die("Thieu PIXELDRAIN_API_KEY (GitHub Actions secret)");
@@ -429,8 +471,22 @@ jobs:
             prepareCookies(cookiesTmp);
             try {
               log(`Link: ${url}`);
-              log(`Slug: ${slug} | BBDownT ${BBDOWNT_VERSION}`);
-              const video = await download(url, dir, cookiesTmp);
+              log(`Slug: ${slug} | BBDownT ${BBDOWNT_VERSION} | trang: ${pages.join(" + ")}`);
+              let video;
+              if (pages.length > 1) {
+                const pageFiles = [];
+                for (let index = 0; index < pages.length; index++) {
+                  const page = pages[index];
+                  const pageUrl = new URL(url);
+                  pageUrl.searchParams.set("p", String(page));
+                  const pageDir = path.join(dir, `part-${String(index + 1).padStart(2, "0")}-p${page}`);
+                  log(`Tải trang ${page} (${index + 1}/${pages.length})`);
+                  pageFiles.push(await download(pageUrl.toString(), pageDir, cookiesTmp, page));
+                }
+                video = joinVideos(pageFiles, path.join(dir, "raw_video.mp4"), dir, pages);
+              } else {
+                video = await download(url, dir, cookiesTmp, pages[0]);
+              }
               const results = [];
               if (segments.length) {
                 const firstEpisode = segments[0].episode;
