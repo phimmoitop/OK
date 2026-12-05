@@ -25,6 +25,8 @@ jobs:
     timeout-minutes: 360
     env:
       PYTHONUNBUFFERED: "1"
+      PYTHONWARNINGS: "ignore"      # ẩn mọi FutureWarning/UserWarning của torch, librosa... (lỗi thật vẫn hiện)
+      TORCH_CPP_LOG_LEVEL: "ERROR"  # ẩn thêm cảnh báo từ phần C++ của torch
       LC_ALL: "C.UTF-8"
       LANG: "C.UTF-8"
       SLUG: ${{ inputs.slug }}
@@ -35,7 +37,8 @@ jobs:
       # ---- Hiệu năng (runner miễn phí ~4 nhân: PROCS x THREADS nên <= 4) ----
       TTS_PROCS: "2"               # số tiến trình chạy song song (mỗi tiến trình nạp 1 model)
       TORCH_THREADS: "2"           # số luồng CPU của mỗi tiến trình
-      TTS_RECYCLE: "40"            # mỗi tiến trình khởi động lại sau N câu để giải phóng RAM (chống rò rỉ)
+      TTS_MIN_AVAIL_MB: "3000"     # RAM trống < ngưỡng này thì worker đã phình sẽ khởi động lại (trả RAM)
+      TTS_MAX_RSS_MB: "6000"       # 1 worker vượt mức này thì khởi động lại bất kể RAM trống
       # ---- Chất lượng / giọng đọc ----
       TTS_MAX_CHARS: "150"         # câu dài hơn sẽ được tách nhỏ rồi ghép lại
       TTS_GAP_MS: "120"            # khoảng lặng giữa các đoạn khi tách câu dài
@@ -388,6 +391,7 @@ jobs:
           cat > tts_run.py <<'EOF'
           import multiprocessing as mp
           import os
+          import queue
           import re
           import sys
           import time
@@ -401,7 +405,9 @@ jobs:
           VTT_PATH = "work/vietnamese.vtt"
           PROCS = max(1, int(os.environ.get("TTS_PROCS", "2")))
           THREADS = max(1, int(os.environ.get("TORCH_THREADS", "2")))
-          RECYCLE = max(1, int(os.environ.get("TTS_RECYCLE", "40")))
+          MIN_AVAIL_MB = int(os.environ.get("TTS_MIN_AVAIL_MB", "3000"))   # RAM trống toàn máy < ngưỡng này -> khởi động lại worker
+          MAX_RSS_MB = int(os.environ.get("TTS_MAX_RSS_MB", "6000"))       # 1 worker dùng quá mức này -> khởi động lại bất kể RAM trống
+          GROW_MB = 400                                                    # chỉ reset nếu worker đã phình thêm ít nhất ngần này so với lúc mới nạp
           MAX_CHARS = max(60, int(os.environ.get("TTS_MAX_CHARS", "150")))
           GAP_MS = max(0, int(os.environ.get("TTS_GAP_MS", "120")))
           NOISE_SCALE = float(os.environ.get("TTS_NOISE_SCALE", "0.667"))
@@ -412,19 +418,53 @@ jobs:
           LOWER = os.environ.get("TTS_LOWER", "0") == "1"
           T0 = time.time()
           _TTS = None
+          BASE_RSS = None
 
 
           def log(msg):
               print(f"[{time.time() - T0:7.1f}s] {msg}", flush=True)
 
 
+          def mem_avail_mb():
+              try:
+                  with open("/proc/meminfo") as f:
+                      for line in f:
+                          if line.startswith("MemAvailable:"):
+                              return int(line.split()[1]) // 1024
+              except Exception:
+                  pass
+              return 10 ** 9
+
+
+          def rss_mb():
+              try:
+                  with open("/proc/self/status") as f:
+                      for line in f:
+                          if line.startswith("VmRSS:"):
+                              return int(line.split()[1]) // 1024
+              except Exception:
+                  pass
+              return 0
+
+
+          def should_recycle():
+              """Trả về lý do cần khởi động lại worker (để giải phóng RAM), hoặc None."""
+              r, a = rss_mb(), mem_avail_mb()
+              if r > MAX_RSS_MB:
+                  return f"rss={r}MB > {MAX_RSS_MB}MB"
+              if a < MIN_AVAIL_MB and BASE_RSS is not None and r > BASE_RSS + GROW_MB:
+                  return f"ram_trong={a}MB < {MIN_AVAIL_MB}MB (rss={r}MB, luc moi nap={BASE_RSS}MB)"
+              return None
+
+
           def get_tts():
-              """Nạp model lười (mỗi tiến trình 1 lần) để lỗi nạp không làm Pool treo."""
-              global _TTS
+              """Nạp model lười (mỗi tiến trình 1 lần)."""
+              global _TTS, BASE_RSS
               if _TTS is None:
                   t = time.time()
                   _TTS = tc.load_cloner(tc.REF_WAV, THREADS)
-                  print(f"[pid {os.getpid()}] nạp model {time.time() - t:.1f}s", flush=True)
+                  BASE_RSS = rss_mb()
+                  print(f"[pid {os.getpid()}] nạp model {time.time() - t:.1f}s | rss={BASE_RSS}MB", flush=True)
               return _TTS
 
 
@@ -540,6 +580,18 @@ jobs:
                   return i, text, False, repr(e), time.time() - t_all, 0.0
 
 
+          def worker_main(wid, job_q, res_q):
+              """Vòng lặp của 1 worker: lấy job, xử lý, kiểm tra RAM; RAM thấp thì tự thoát để main tạo worker mới."""
+              while True:
+                  job = job_q.get()
+                  res_q.put(("start", wid, job))
+                  res = process(job)
+                  reason = should_recycle()
+                  res_q.put(("done", wid, res, reason))
+                  if reason:
+                      return
+
+
           def main():
               if not os.path.exists(VTT_PATH):
                   print(f"Missing {VTT_PATH}")
@@ -550,7 +602,8 @@ jobs:
               vtt = webvtt.read(VTT_PATH)
               os.makedirs("chunks", exist_ok=True)
               total = len(vtt)
-              log(f"[V-TTS] procs={PROCS} x threads={THREADS} | recycle={RECYCLE} | max_chars={MAX_CHARS} | "
+              log(f"[V-TTS] procs={PROCS} x threads={THREADS} | reset khi RAM trong < {MIN_AVAIL_MB}MB "
+                  f"(hoac rss > {MAX_RSS_MB}MB) | max_chars={MAX_CHARS} | "
                   f"noise={NOISE_SCALE}/{NOISE_SCALE_W} | length_scale={LENGTH_SCALE} | cues={total}")
 
               jobs = []
@@ -562,26 +615,114 @@ jobs:
               ERROR_THRESHOLD = max(1, int(len(jobs) * ERROR_RATIO))
               log(f"[V-TTS] jobs={len(jobs)} | Dung neu loi >= {ERROR_THRESHOLD}/{len(jobs)} doan")
 
-              failed = []
-              made = 0
-              audio_sec = 0.0
               ctx = mp.get_context("spawn")
-              # Tiến trình con tự khởi động lại sau RECYCLE câu để trả RAM (V-TTS rò rỉ bộ nhớ)
-              with ctx.Pool(processes=PROCS, maxtasksperchild=RECYCLE) as pool:
-                  for n, res in enumerate(pool.imap_unordered(process, jobs, chunksize=1), 1):
-                      i, text, ok, msg, took, dur = res
+              job_q, res_q = ctx.Queue(), ctx.Queue()
+              for j in jobs:
+                  job_q.put(j)
+
+              procs, inflight = {}, {}
+              state = {"next": 0}
+
+              def spawn():
+                  wid = state["next"]
+                  state["next"] += 1
+                  p = ctx.Process(target=worker_main, args=(wid, job_q, res_q), daemon=True)
+                  p.start()
+                  procs[wid] = p
+
+              for _ in range(PROCS):
+                  spawn()
+
+              failed, finished = [], set()
+              made, resets, audio_sec, n = 0, 0, 0.0, 0
+              requeued = set()
+              last_check = time.time()
+              lost_streak = {"n": 0}
+
+              def check_dead(lost_check=False):
+                  """Worker bị giết đột ngột (vd. hết RAM, exit != 0): đưa job đang làm dở vào hàng đợi lại 1 lần."""
+                  nonlocal n
+                  touched = False
+                  for wid, p in list(procs.items()):
+                      if p.is_alive() or p.exitcode in (0, None):
+                          continue
+                      job = inflight.pop(wid, None)
+                      del procs[wid]
+                      log(f"[CANH BAO] worker {wid} chet bat thuong (exit={p.exitcode}) | job dang lam: {job[0] if job else None}")
+                      if job is not None and job[0] not in finished:
+                          if job[0] in requeued:
+                              finished.add(job[0])
+                              failed.append(job)
+                              n += 1
+                              log(f"c{job[0]} THAT BAI -> worker chet 2 lan | [{n}/{len(jobs)}]")
+                          else:
+                              requeued.add(job[0])
+                              job_q.put(job)
+                          touched = True
+                      spawn()
+                  # Hàng đợi trống, không worker nào đang làm mà vẫn thiếu kết quả: job bị mất (worker chết trước khi báo "start")
+                  # (job_q.empty() không đáng tin ngay sau put(), nên cần thấy tình trạng này 2 lần liên tiếp)
+                  cond = lost_check and not touched and not inflight and n < len(jobs) and job_q.empty()
+                  lost_streak["n"] = lost_streak["n"] + 1 if cond else 0
+                  if lost_streak["n"] >= 2:
+                      lost_streak["n"] = 0
+                      for j in jobs:
+                          if j[0] in finished:
+                              continue
+                          if j[0] in requeued:
+                              finished.add(j[0])
+                              failed.append(j)
+                              n += 1
+                              log(f"c{j[0]} THAT BAI -> mat job 2 lan | [{n}/{len(jobs)}]")
+                          else:
+                              requeued.add(j[0])
+                              job_q.put(j)
+                              log(f"[CANH BAO] job c{j[0]} bi mat, dua vao hang doi lai")
+
+              while n < len(jobs):
+                  try:
+                      msg = res_q.get(timeout=15)
+                  except queue.Empty:
+                      check_dead(lost_check=True)
+                      last_check = time.time()
+                      continue
+                  if time.time() - last_check > 15:
+                      check_dead()
+                      last_check = time.time()
+                  if msg[0] == "start":
+                      inflight[msg[1]] = msg[2]
+                      continue
+                  _, wid, res, reason = msg
+                  inflight.pop(wid, None)
+                  i, text, ok, err, took, dur = res
+                  if i not in finished:
+                      finished.add(i)
+                      n += 1
                       if ok:
                           made += 1
                           audio_sec += dur
                       else:
                           failed.append((i, text))
-                          log(f"c{i} THAT BAI -> bo qua | tong {took:.1f}s | {msg} | [{n}/{len(jobs)}]")
+                          log(f"c{i} THAT BAI -> bo qua | tong {took:.1f}s | {err} | [{n}/{len(jobs)}]")
                       if n % 10 == 0 or n == len(jobs):
                           el = time.time() - T0
                           eta = (len(jobs) - n) / (n / el) / 60 if n else 0
                           log(f"[TIEN DO] {n}/{len(jobs)} | ok={made} | loi={len(failed)} | "
                               f"audio={audio_sec / 60:.1f} phut | RTF={el / max(audio_sec, 1):.2f} | "
-                              f"con lai ~{eta:.0f} phut")
+                              f"reset={resets} | ram_trong={mem_avail_mb()}MB | con lai ~{eta:.0f} phut")
+                  if reason:
+                      resets += 1
+                      log(f"[RESET] worker {wid} khoi dong lai vi {reason}")
+                      p = procs.pop(wid, None)
+                      if p is not None:
+                          p.join(timeout=20)
+                      if n < len(jobs):
+                          spawn()
+
+              for p in procs.values():
+                  p.terminate()
+              for p in procs.values():
+                  p.join(timeout=10)
 
               failed.sort()
               failed_count = len(failed)
@@ -593,7 +734,7 @@ jobs:
                   sys.exit(1)
               with open("count.txt", "w") as f:
                   f.write(str(total))
-              print(f"[DONE] Generated {total} TTS chunks (V-TTS ok={made}, loi={failed_count})")
+              print(f"[DONE] Generated {total} TTS chunks (V-TTS ok={made}, loi={failed_count}, reset={resets})")
 
 
           if __name__ == "__main__":
