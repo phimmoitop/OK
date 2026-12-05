@@ -43,9 +43,9 @@ jobs:
       # ---- Chất lượng / giọng đọc ----
       TTS_MAX_CHARS: "150"         # câu dài hơn sẽ được tách nhỏ rồi ghép lại
       TTS_GAP_MS: "120"            # khoảng lặng giữa các đoạn khi tách câu dài
-      TTS_NOISE_SCALE: "0.667"     # độ biến thiên giọng (thấp hơn = ổn định hơn)
-      TTS_NOISE_SCALE_W: "0.8"     # độ biến thiên nhịp
-      TTS_LENGTH_SCALE: "0.7"      # <1.0 nói nhanh hơn, >1.0 nói chậm hơn
+      TTS_NOISE_SCALE: "0.1"     # độ biến thiên giọng (thấp hơn = ổn định hơn)
+      TTS_NOISE_SCALE_W: "1"     # độ biến thiên nhịp
+      TTS_LENGTH_SCALE: "1.1"      # <1.0 nói nhanh hơn, >1.0 nói chậm hơn
       TTS_SEED: "1234"
       TTS_ERROR_RATIO: "0.1"
       TTS_LOWER: "0"               # 1 = ép chữ thường như bản cũ
