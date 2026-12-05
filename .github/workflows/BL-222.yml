@@ -30,14 +30,14 @@ jobs:
       # ---- Giọng mẫu để clone ----
       REF_URL: "https://raw.githubusercontent.com/phimmoitop/OK/main/tts.mp3"
       # Transcript CHÍNH XÁC của tts.mp3 (đúng từng chữ, có dấu câu). ViZipVoice dùng cặp "audio + text" làm prompt.
-      REF_TEXT: "Bạn mô tả giúp mình, giọng khác ở chỗ nào được không, cảm ơn bạn nhé, chúc mừng sinh nhật vui vẻ. Hôm nay cuối cùng cũng có thể làm điều mà mình mong muốn nhất rồi."
+      REF_TEXT: "Bạn mô tả giúp mình, giọng khác ở chỗ nào, cảm ơn bạn nhé."
       # ---- Hiệu năng (runner miễn phí ~4 nhân: PROCS x THREADS nên <= 4; mỗi tiến trình ~1.5 GB RAM) ----
-      TTS_PROCS: "4"               # số tiến trình chạy song song (mỗi tiến trình nạp 1 model)
-      TORCH_THREADS: "1"           # số luồng CPU của mỗi tiến trình
+      TTS_PROCS: "2"               # số tiến trình chạy song song (mỗi tiến trình nạp 1 model)
+      TORCH_THREADS: "2"           # số luồng CPU của mỗi tiến trình
       TTS_MIN_AVAIL_MB: "3000"     # RAM trống < ngưỡng này thì worker đã phình sẽ khởi động lại
       TTS_MAX_RSS_MB: "6000"       # 1 worker vượt mức này thì khởi động lại bất kể RAM trống
       # ---- Chất lượng / tốc độ ----
-      TTS_NUM_STEP: "16"           # số bước giải mã: càng thấp càng nhanh nhưng chất lượng giảm (thử 10-12 nếu cần nhanh)
+      TTS_NUM_STEP: "10"           # số bước giải mã: càng thấp càng nhanh nhưng chất lượng giảm (thử 10-12 nếu cần nhanh)
       TTS_SPEED: "1.0"             # >1.0 nói nhanh hơn, <1.0 nói chậm hơn
       TTS_GUIDANCE: "1.0"
       TTS_SEED: "1234"
@@ -373,6 +373,21 @@ jobs:
               return _TTS
 
 
+          _NORM = None
+          _PROMPT_NORM = None
+
+
+          def prep_text(text):
+              """Chuẩn hóa tiếng Việt (số, viết tắt...). soe_vinorm.normalize_text dựng lại cả bộ chuẩn hóa ở MỖI lần gọi
+              (và wrapper gọi nó cả cho transcript mẫu), nên ở đây dựng 1 lần/tiến trình rồi dùng lại."""
+              global _NORM
+              from zipvoice.vizipvoice import cleanup_vietnamese_spacing
+              if _NORM is None:
+                  from soe_vinorm.normalizer import SoeNormalizer
+                  _NORM = SoeNormalizer()
+              return cleanup_vietnamese_spacing(_NORM.normalize(text))
+
+
           def normalize_for_tts(text):
               text = unicodedata.normalize("NFKC", text)
               text = re.sub(r"\{[^}]*\}", " ", text)
@@ -417,12 +432,18 @@ jobs:
               out = f"chunks/c_{i}.mp3"
               wav = f"tmpwav/c_{i}.wav"
               t_all = time.time()
+              global _PROMPT_NORM
               try:
-                  # ViZipVoice tự chuẩn hóa tiếng Việt (số, viết tắt...), tách câu, sinh từng câu rồi ghép có crossfade
+                  # Chuẩn hóa 1 lần ở đây (transcript mẫu chỉ chuẩn hóa 1 lần/tiến trình), wrapper chỉ tách câu,
+                  # sinh từng câu rồi ghép có crossfade
+                  if _PROMPT_NORM is None:
+                      _PROMPT_NORM = prep_text(tc.REF_TEXT) or tc.REF_TEXT
+                  norm_text = prep_text(text) or text
                   get_tts().synthesize(
                       prompt_wav=tc.REF_WAV,
-                      prompt_text=tc.REF_TEXT,
-                      text=text,
+                      prompt_text=_PROMPT_NORM,
+                      text=norm_text,
+                      normalize_vietnamese=False,
                       output_path=wav,
                       num_step=NUM_STEP,
                       guidance_scale=GUIDANCE,
@@ -573,7 +594,7 @@ jobs:
                       else:
                           failed.append((i, text))
                           log(f"c{i} THAT BAI -> bo qua | tong {took:.1f}s | {err} | [{n}/{len(jobs)}]")
-                      if n % 10 == 0 or n == len(jobs):
+                      if n % 10 == 0 or n <= 2 * PROCS or n == len(jobs):
                           el = time.time() - T0
                           eta = (len(jobs) - n) / (n / el) / 60 if n else 0
                           log(f"[TIEN DO] {n}/{len(jobs)} | ok={made} | loi={len(failed)} | "
