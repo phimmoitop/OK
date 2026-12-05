@@ -33,8 +33,8 @@ jobs:
       REF_URL: "https://raw.githubusercontent.com/phimmoitop/OK/main/tts.mp3"
       REF_MAX_SEC: "10"            # V-TTS khuyến nghị mẫu 3-10 giây, sạch, 1 người nói
       # ---- Hiệu năng (runner miễn phí ~4 nhân: PROCS x THREADS nên <= 4) ----
-      TTS_PROCS: "3"               # số tiến trình chạy song song (mỗi tiến trình nạp 1 model)
-      TORCH_THREADS: "1"           # số luồng CPU của mỗi tiến trình
+      TTS_PROCS: "2"               # số tiến trình chạy song song (mỗi tiến trình nạp 1 model)
+      TORCH_THREADS: "2"           # số luồng CPU của mỗi tiến trình
       # ---- Chất lượng / giọng đọc ----
       TTS_MAX_CHARS: "150"         # câu dài hơn sẽ được tách nhỏ rồi ghép lại
       TTS_GAP_MS: "120"            # khoảng lặng giữa các đoạn khi tách câu dài
@@ -596,7 +596,18 @@ jobs:
           if __name__ == "__main__":
               main()
           EOF
-          python3 tts_run.py
+
+          # Giám sát RAM/CPU mỗi 20s vào log, để biết runner có bị quá tải/hết RAM trước khi bị hủy không
+          (
+            while true; do
+              echo "[MON] $(free -m | awk '/Mem:/{printf "ram_used=%dMB ram_avail=%dMB", $3, $7}') load=$(cut -d' ' -f1 /proc/loadavg) disk_free=$(df -m . | awk 'NR==2{print $4}')MB | top: $(ps -eo rss,comm --sort=-rss | awk 'NR>1 && NR<=4{printf "%s=%dMB ", $2, $1/1024}')"
+              sleep 20
+            done
+          ) &
+          MON_PID=$!
+          trap 'kill $MON_PID 2>/dev/null || true' EXIT
+
+          nice -n 5 python3 tts_run.py
 
       # ============================================================
       # ĐÓNG GÓI {slug}-AUDIO.zip (toàn bộ chunks/c_*.mp3, tên = chỉ số cue trong vtt)
