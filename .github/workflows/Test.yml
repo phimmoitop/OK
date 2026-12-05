@@ -46,8 +46,26 @@ jobs:
           set -eux
           mkdir -p out
           curl -fL --retry 5 "$REF_URL" -o ref_raw.mp3
-          # wav mono 24 kHz, giữ nguyên độ dài, không cắt/chuẩn hóa
-          ffmpeg -y -loglevel error -i ref_raw.mp3 -ac 1 -ar 24000 prompt.wav
+          # wav mono 24 kHz, giữ nguyên độ dài, không cắt/chuẩn hóa (runner không có ffmpeg -> dùng PyAV)
+          python -m pip install --disable-pip-version-check av soundfile
+          python3 - <<'PY'
+          import av, numpy as np, soundfile as sf
+          c = av.open("ref_raw.mp3")
+          rs = av.AudioResampler(format="flt", layout="mono", rate=24000)
+          parts = []
+          def take(x):
+              if x is None:
+                  return
+              for f in (x if isinstance(x, list) else [x]):
+                  parts.append(f.to_ndarray().reshape(-1))
+          for fr in c.decode(audio=0):
+              take(rs.resample(fr))
+          take(rs.resample(None))
+          c.close()
+          a = np.concatenate(parts).astype(np.float32)
+          print(f"[REF] {len(a)/24000:.1f}s, peak={float(np.abs(a).max()):.3f}")
+          sf.write("prompt.wav", a, 24000, subtype="PCM_16")
+          PY
 
       - name: Synthesize test sentences
         env:
