@@ -1,0 +1,632 @@
+name: "NEW [02/04] SUB → TTS (V-TTS clone giọng)"
+
+# LƯU Ý GIẤY PHÉP: V-TTS dùng CC BY-NC 4.0 (chỉ phi thương mại, dùng thương mại
+# cần xin phép tác giả bằng văn bản). Chỉ clone giọng của chính bạn hoặc giọng
+# bạn có quyền sử dụng.
+
+on:
+  workflow_dispatch:
+    inputs:
+      link:
+        description: "RAWID-SUB-SUBID"
+        required: true
+        type: string
+      slug:
+        description: "slug"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  tts:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    env:
+      PYTHONUNBUFFERED: "1"
+      LC_ALL: "C.UTF-8"
+      LANG: "C.UTF-8"
+      SLUG: ${{ inputs.slug }}
+      PYTHONPATH: ${{ github.workspace }}/vtts
+      # ---- Giọng mẫu để clone ----
+      REF_URL: "https://raw.githubusercontent.com/phimmoitop/OK/main/tts.mp3"
+      REF_MAX_SEC: "10"            # V-TTS khuyến nghị mẫu 3-10 giây, sạch, 1 người nói
+      # ---- Hiệu năng (runner miễn phí ~4 nhân: PROCS x THREADS nên <= 4) ----
+      TTS_PROCS: "2"               # số tiến trình chạy song song (mỗi tiến trình nạp 1 model)
+      TORCH_THREADS: "2"           # số luồng CPU của mỗi tiến trình
+      # ---- Chất lượng / giọng đọc ----
+      TTS_MAX_CHARS: "150"         # câu dài hơn sẽ được tách nhỏ rồi ghép lại
+      TTS_GAP_MS: "120"            # khoảng lặng giữa các đoạn khi tách câu dài
+      TTS_NOISE_SCALE: "0.667"     # độ biến thiên giọng (thấp hơn = ổn định hơn)
+      TTS_NOISE_SCALE_W: "0.8"     # độ biến thiên nhịp
+      TTS_LENGTH_SCALE: "1.0"      # <1.0 nói nhanh hơn, >1.0 nói chậm hơn
+      TTS_SEED: "1234"
+      TTS_ERROR_RATIO: "0.1"
+      TTS_LOWER: "0"               # 1 = ép chữ thường như bản cũ
+
+    steps:
+      # Không checkout repo của bạn. Chỉ clone V-TTS (pin commit) + pip.
+      - name: Setup Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+
+      # Cache pip + HuggingFace + trọng số model: lần sau không phải tải lại.
+      # (Cache chỉ được lưu khi job chạy thành công.)
+      - name: Cache pip + model weights
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/pip
+            ~/.cache/huggingface
+            pretrained
+          key: vtts-${{ runner.os }}-py311-e22eef3-v1
+
+      - name: Install V-TTS + Python packages
+        run: |
+          set -eux
+          # Bản torch CPU (nhỏ hơn nhiều so với bản CUDA mặc định)
+          python -m pip install --disable-pip-version-check \
+            torch==2.5.1 torchaudio==2.5.1 --index-url https://download.pytorch.org/whl/cpu
+
+          # Clone V-TTS đúng commit đã kiểm tra
+          git clone -q https://github.com/tronghieuit/v-tts.git vtts
+          git -C vtts checkout -q e22eef3267869375e40a096b376cde94aa41e610
+
+          # Dependencies của V-TTS (bỏ torch/torchaudio/gradio) + gói của workflow
+          grep -v -i -E '^(torch|torchaudio|gradio)' vtts/requirements.txt > /tmp/req.txt
+          python -m pip install --disable-pip-version-check -r /tmp/req.txt webvtt-py av
+
+          # File helper dùng chung: đọc/ghi audio bằng PyAV + nạp V-TTS clone
+          cat > tts_common.py <<'EOF'
+          import glob
+          import os
+          from fractions import Fraction
+
+          import av
+          import numpy as np
+
+          SR = 24000                    # V-TTS xuất 24 kHz -> giữ nguyên, không resample
+          REF_WAV = "work/ref.wav"      # giọng mẫu đã xử lý (mono, 24 kHz)
+
+
+          def decode_audio(src):
+              """Đọc file audio bất kỳ -> float32 mono, SR Hz."""
+              c = av.open(src)
+              rs = av.AudioResampler(format="flt", layout="mono", rate=SR)
+              parts = []
+
+              def take(x):
+                  if x is None:
+                      return
+                  for f in (x if isinstance(x, list) else [x]):
+                      parts.append(f.to_ndarray().reshape(-1))
+
+              for frame in c.decode(audio=0):
+                  take(rs.resample(frame))
+              take(rs.resample(None))
+              c.close()
+              return np.concatenate(parts).astype(np.float32) if parts else np.zeros(0, np.float32)
+
+
+          def encode_mp3(arr, out_path):
+              """float32 mono (SR Hz) -> file MP3."""
+              arr = np.clip(np.asarray(arr, dtype=np.float32).reshape(-1), -1.0, 1.0)
+              c = av.open(out_path, "w", format="mp3")
+              st = c.add_stream("libmp3lame", rate=SR)
+              st.layout = "mono"
+              st.bit_rate = 128000
+              pos, block = 0, 4096
+              while pos < len(arr):
+                  blk = arr[pos:pos + block]
+                  fr = av.AudioFrame.from_ndarray(blk.reshape(1, -1), format="flt", layout="mono")
+                  fr.sample_rate = SR
+                  fr.time_base = Fraction(1, SR)
+                  fr.pts = pos
+                  for p in st.encode(fr):
+                      c.mux(p)
+                  pos += len(blk)
+              for p in st.encode(None):
+                  c.mux(p)
+              c.close()
+
+
+          def load_cloner(ref_path=REF_WAV, threads=None):
+              """Nạp V-TTS zero-shot, trích embedding giọng mẫu MỘT lần rồi dùng lại cho mọi câu."""
+              import torch
+              if threads:
+                  torch.set_num_threads(int(threads))
+              ckpts = sorted(glob.glob("pretrained/zeroshot/G_*.pth"))
+              if not ckpts or not os.path.exists("pretrained/zeroshot/config.json"):
+                  raise FileNotFoundError("Thiếu pretrained/zeroshot (checkpoint/config)")
+              if not os.path.exists("pretrained/hasp/pytorch_model.bin"):
+                  raise FileNotFoundError("Thiếu pretrained/hasp/pytorch_model.bin (speaker encoder)")
+              from v_tts import ZeroShotTTS
+              tts = ZeroShotTTS(checkpoint_path=ckpts[-1],
+                                config_path="pretrained/zeroshot/config.json",
+                                device="cpu")
+              emb = tts.extract_embeddings(ref_path)
+              # synthesize() gọi self.extract_embeddings() mỗi câu -> thay bằng bản đã cache
+              tts.extract_embeddings = lambda _path, _e=emb: _e
+              return tts
+
+
+          def to_sr(audio, sr):
+              """Đưa audio về SR nếu model xuất tần số khác."""
+              audio = np.asarray(audio, dtype=np.float32).reshape(-1)
+              if int(sr) == SR:
+                  return audio
+              from math import gcd
+              from scipy.signal import resample_poly
+              g = gcd(SR, int(sr))
+              return resample_poly(audio, SR // g, int(sr) // g).astype(np.float32)
+          EOF
+          python3 -c "import av, webvtt, numpy, torch, librosa, tts_common; print('torch', torch.__version__, '| ALL IMPORTS OK')"
+
+      # Validate input + smoke test Pixeldrain key: lỗi thì dừng ngay
+      - name: Validate inputs + Pixeldrain smoke test
+        env:
+          LINK: ${{ inputs.link }}
+          PD_KEY: ${{ secrets.PIXELDRAIN_API_KEY }}
+        run: |
+          set -euo pipefail
+          for c in curl jq zip unzip; do
+            command -v "$c" >/dev/null || { echo "::error::Runner thiếu '$c' (thêm: sudo apt-get install -y $c)"; exit 1; }
+          done
+          [[ "$SLUG" =~ ^[A-Za-z0-9_-]{1,100}$ ]] || { echo '::error::slug chỉ được chứa A-Z a-z 0-9 _ -'; exit 1; }
+          LINK="$(echo -n "$LINK" | tr -d '[:space:]')"
+          [[ "$LINK" =~ ^([A-Za-z0-9_-]+)-SUB-([A-Za-z0-9_-]+)$ ]] || { echo '::error::link phải có dạng RAWID-SUB-SUBID'; exit 1; }
+          RAW_ID="${BASH_REMATCH[1]}"
+          SUB_ID="${BASH_REMATCH[2]}"
+          echo "RAW_ID=$RAW_ID" >> "$GITHUB_ENV"
+          echo "SUB_ID=$SUB_ID" >> "$GITHUB_ENV"
+          echo "RAW=$RAW_ID | SUB zip=$SUB_ID"
+          [ -n "$PD_KEY" ] || { echo '::error::Missing GitHub secret PIXELDRAIN_API_KEY'; exit 1; }
+          code=$(curl -s -o /tmp/pd_user.json -w "%{http_code}" --retry 3 --retry-all-errors \
+            -u ":$PD_KEY" "https://pixeldrain.com/api/user" || true)
+          echo "HTTP $code"
+          [ "$code" = "200" ] || { echo "::error::Pixeldrain API key sai / không truy cập được: $(head -c 300 /tmp/pd_user.json 2>/dev/null)"; exit 1; }
+          can_upload=$(jq -r '.can_upload // true' /tmp/pd_user.json)
+          echo "Pixeldrain user: $(jq -r '.username' /tmp/pd_user.json) | can_upload=$can_upload"
+          [ "$can_upload" != "false" ] || { echo '::error::Tài khoản Pixeldrain chưa được phép upload (cần xác minh email)'; exit 1; }
+          mkdir -p work chunks dl
+
+      # ============================================================
+      # TẢI GIỌNG MẪU (tts.mp3) -> work/ref.wav (mono 24 kHz, cắt lặng, tối đa REF_MAX_SEC)
+      # ============================================================
+      - name: Download reference voice (tts.mp3)
+        run: |
+          set -euo pipefail
+          curl -fL --retry 5 --retry-delay 3 --retry-all-errors "$REF_URL" -o work/ref_raw.mp3 \
+            || { echo "::error::Không tải được giọng mẫu từ $REF_URL (repo phải public, đúng nhánh/tên file)"; exit 1; }
+          [ -s work/ref_raw.mp3 ] || { echo '::error::File giọng mẫu rỗng'; exit 1; }
+          ls -l work/ref_raw.mp3
+          python3 <<'PY'
+          import os, sys
+          import numpy as np
+          import soundfile as sf
+          import tts_common as tc
+
+          a = tc.decode_audio("work/ref_raw.mp3")
+          if a.size == 0:
+              print("::error::Không giải mã được tts.mp3 (có đúng là file audio không?)"); sys.exit(1)
+          print(f"[REF] gốc: {len(a) / tc.SR:.1f}s")
+
+          # Cắt lặng đầu/cuối theo năng lượng từng khung 20ms
+          win = int(tc.SR * 0.02)
+          n = len(a) // win
+          if n > 0:
+              rms = np.sqrt((a[:n * win].reshape(n, win) ** 2).mean(axis=1))
+              idx = np.where(rms > 0.1 * rms.max())[0]
+              if idx.size:
+                  a = a[idx[0] * win:(idx[-1] + 1) * win]
+
+          max_sec = float(os.environ.get("REF_MAX_SEC", "10"))
+          if len(a) / tc.SR > max_sec:
+              a = a[:int(max_sec * tc.SR)]
+          dur = len(a) / tc.SR
+          peak = float(np.abs(a).max())
+          if dur < 1.0 or peak < 0.005:
+              print("::error::Giọng mẫu quá ngắn hoặc gần như im lặng"); sys.exit(1)
+          if dur < 3.0:
+              print(f"::warning::Giọng mẫu chỉ {dur:.1f}s (nên 3-10s), chất lượng clone có thể kém")
+          a = (a / peak * 0.95).astype(np.float32)
+          sf.write(tc.REF_WAV, a, tc.SR, subtype="PCM_16")
+          print(f"[REF] dùng {dur:.1f}s -> {tc.REF_WAV}")
+          PY
+
+      # Tải trọng số model (dùng cache nếu có) + chạy thử clone 1 câu: lỗi thì dừng ngay
+      - name: Download model weights + smoke test clone
+        run: |
+          python3 <<'PY'
+          import os, sys, time
+          import numpy as np
+          from huggingface_hub import HfApi, hf_hub_download
+
+          # Tự tải đúng vị trí (hàm auto-download của V-TTS đặt file sai thư mục)
+          repo = "v-tts/v-zeroshot-voice-cloning"
+          if not (os.path.exists("pretrained/zeroshot/config.json")
+                  and any(f.startswith("G_") for f in os.listdir("pretrained/zeroshot"))):
+              files = HfApi().list_repo_files(repo, repo_type="space")
+              cks = sorted(f for f in files
+                           if f.startswith("pretrained/zeroshot/")
+                           and os.path.basename(f).startswith("G_") and f.endswith(".pth"))
+              if not cks or "pretrained/zeroshot/config.json" not in files:
+                  print("::error::Không thấy checkpoint/config trong HF space", repo); sys.exit(1)
+              for f in (cks[-1], "pretrained/zeroshot/config.json"):
+                  print("[HF] tải", f, flush=True)
+                  hf_hub_download(repo_id=repo, filename=f, repo_type="space", local_dir=".")
+          if not os.path.exists("pretrained/hasp/pytorch_model.bin"):
+              print("[HF] tải speaker encoder", flush=True)
+              os.makedirs("pretrained/hasp", exist_ok=True)
+              hf_hub_download(repo_id="Edresson/Speaker_Encoder_H_ASP",
+                              filename="pytorch_model.bin", local_dir="pretrained/hasp")
+          os.system("ls -lhR pretrained | head -30")
+
+          import tts_common as tc
+          t0 = time.time()
+          tts = tc.load_cloner(tc.REF_WAV, os.environ.get("TORCH_THREADS", "2"))
+          print(f"[MODEL] nạp xong sau {time.time() - t0:.1f}s")
+
+          text = "Xin chào các bạn, đây là giọng nói được nhân bản từ file mẫu. Hôm nay trời đẹp quá."
+          t1 = time.time()
+          audio, sr = tts.synthesize(text, reference_audio=tc.REF_WAV)
+          took = time.time() - t1
+          a = tc.to_sr(audio, sr)
+          dur = len(a) / tc.SR
+          print(f"[SMOKE] sr={sr} | synth {took:.1f}s -> audio {dur:.2f}s | RTF={took / max(dur, 0.01):.2f} | peak={float(np.abs(a).max()):.3f}")
+          if dur < 0.5 or float(np.abs(a).max()) < 0.01 or not np.isfinite(a).all():
+              print("::error::Audio thử nghiệm rỗng/bất thường"); sys.exit(1)
+          tc.encode_mp3(a, "clone-sample.mp3")
+          b = tc.decode_audio("clone-sample.mp3")
+          print(f"[SMOKE] mp3 ok: {os.path.getsize('clone-sample.mp3')} bytes, decode lại {len(b) / tc.SR:.2f}s")
+          if len(b) / tc.SR < 0.5:
+              print("::error::Ghi MP3 lỗi"); sys.exit(1)
+          PY
+
+      # Để bạn nghe thử giọng clone ngay sau khi chạy (tải ở mục Artifacts của lần chạy)
+      - name: Upload clone sample (để nghe thử)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: clone-sample
+          path: |
+            clone-sample.mp3
+            work/ref.wav
+          if-no-files-found: ignore
+          retention-days: 7
+
+      # ============================================================
+      # TẢI {slug}-SUB.zip -> chỉ lấy vietnamese.vtt (cho TTS)
+      # ============================================================
+      - name: Download SUB zip from Pixeldrain and extract
+        timeout-minutes: 60
+        env:
+          PD_KEY: ${{ secrets.PIXELDRAIN_API_KEY }}
+        run: |
+          set -euo pipefail
+          AUTH=()
+          [ -n "${PD_KEY:-}" ] && AUTH=(-u ":$PD_KEY")
+
+          DL_URL="https://pixeldrain.com/api/file/${SUB_ID}?download"
+          INFO_URL="https://pixeldrain.com/api/file/${SUB_ID}/info"
+
+          info=$(curl -fsS --retry 5 --retry-delay 5 --retry-all-errors "${AUTH[@]}" "$INFO_URL" || true)
+          [ -n "$info" ] || { echo "::error::Không lấy được thông tin file SUB '$SUB_ID' (sai ID / file đã bị xóa?)"; exit 1; }
+          want=$(jq -r '.hash_sha256 // empty' <<<"$info" 2>/dev/null || true)
+          size=$(jq -r '.size // 0' <<<"$info" 2>/dev/null || echo 0)
+          echo "[SUB] id=$SUB_ID name=$(jq -r '.name' <<<"$info") size=$((size / 1024)) KB sha256=${want:-?}"
+
+          is_ok() {
+            [ -s sub.zip ] || return 1
+            if [ -n "$want" ]; then
+              [ "$(sha256sum sub.zip | cut -d' ' -f1)" = "$want" ]
+            else
+              unzip -tq sub.zip >/dev/null 2>&1
+            fi
+          }
+
+          ok=0
+          for attempt in $(seq 1 10); do
+            if is_ok; then ok=1; break; fi
+            if [ -f sub.zip ] && [ "$size" -gt 0 ] && [ "$(stat -c %s sub.zip)" -ge "$size" ]; then
+              echo "::warning::sub.zip đủ dung lượng nhưng sai, tải lại từ đầu."
+              rm -f sub.zip
+            fi
+            echo "[GET SUB] attempt $attempt/10"
+            curl -fL --retry 5 --retry-delay 5 --retry-all-errors -C - "${AUTH[@]}" \
+              "$DL_URL" -o sub.zip \
+              || echo "::warning::curl lỗi lần $attempt, thử tiếp (resume)."
+            sleep 3
+          done
+          if [ "$ok" -ne 1 ] && is_ok; then ok=1; fi
+          [ "$ok" -eq 1 ] || { echo "::error::Không tải được file SUB '$SUB_ID' hợp lệ sau 10 lần thử."; exit 1; }
+          echo "[OK] sub.zip hợp lệ"
+
+          # Bước 2 chỉ cần vietnamese.vtt (không đụng raw.txt / video RAW)
+          unzip -o -q sub.zip vietnamese.vtt -d dl || { echo "::error::SUB zip thiếu vietnamese.vtt (có chắc ID là {slug}-SUB.zip của bước 1?)"; exit 1; }
+          [ -s dl/vietnamese.vtt ] || { echo '::error::vietnamese.vtt rỗng'; exit 1; }
+          mv dl/vietnamese.vtt work/
+          rm -rf dl sub.zip
+          ls -lh work/
+
+      - name: TTS Generation (V-TTS clone + Vietnamese VTT)
+        run: |
+          cat > tts_run.py <<'EOF'
+          import multiprocessing as mp
+          import os
+          import re
+          import sys
+          import time
+          import unicodedata
+
+          import numpy as np
+          import webvtt
+
+          import tts_common as tc
+
+          VTT_PATH = "work/vietnamese.vtt"
+          PROCS = max(1, int(os.environ.get("TTS_PROCS", "2")))
+          THREADS = max(1, int(os.environ.get("TORCH_THREADS", "2")))
+          MAX_CHARS = max(60, int(os.environ.get("TTS_MAX_CHARS", "150")))
+          GAP_MS = max(0, int(os.environ.get("TTS_GAP_MS", "120")))
+          NOISE_SCALE = float(os.environ.get("TTS_NOISE_SCALE", "0.667"))
+          NOISE_SCALE_W = float(os.environ.get("TTS_NOISE_SCALE_W", "0.8"))
+          LENGTH_SCALE = float(os.environ.get("TTS_LENGTH_SCALE", "1.0"))
+          SEED = int(os.environ.get("TTS_SEED", "1234"))
+          ERROR_RATIO = float(os.environ.get("TTS_ERROR_RATIO", "0.1"))
+          LOWER = os.environ.get("TTS_LOWER", "0") == "1"
+          T0 = time.time()
+          _TTS = None
+
+
+          def log(msg):
+              print(f"[{time.time() - T0:7.1f}s] {msg}", flush=True)
+
+
+          def get_tts():
+              """Nạp model lười (mỗi tiến trình 1 lần) để lỗi nạp không làm Pool treo."""
+              global _TTS
+              if _TTS is None:
+                  t = time.time()
+                  _TTS = tc.load_cloner(tc.REF_WAV, THREADS)
+                  print(f"[pid {os.getpid()}] nạp model {time.time() - t:.1f}s", flush=True)
+              return _TTS
+
+
+          def normalize_for_tts(text):
+              text = unicodedata.normalize("NFKC", text)
+              text = re.sub(r"\{[^}]*\}", " ", text)
+              text = re.sub(r"<[^>]+>", " ", text)
+              text = text.replace("\\N", " ").replace("\\n", " ")
+              text = re.sub(r"[\u3000-\u303f\u3400-\u4dbf\u4e00-\u9fff]", " ", text)
+              text = re.sub(r"[‘’´`]", "'", text)
+              text = re.sub(r"[–—―]", "-", text)
+              if LOWER:
+                  text = text.lower()
+              text = re.sub(r"\b([a-zà-ỹđ])-\1", r"\1", text)
+              text = re.sub(r"[^\w\s,.!?;:'%/-]|_", " ", text)
+              text = re.sub(r"\.{2,}", ".", text)
+              text = re.sub(r"([,;:!?])\1+", r"\1", text)
+              text = re.sub(r"\s+([,.;:!?])", r"\1", text)
+              text = re.sub(r"([,;:!?])(?=\S)", r"\1 ", text)
+              text = re.sub(r"\.(?=[^\W\d_])", ". ", text)
+              text = re.sub(r"\s+", " ", text).strip(" ,.;:-'")
+              if not re.search(r"\w", text):
+                  return ""
+              if not text.endswith((".", "!", "?")):
+                  text += "."
+              return text
+
+
+          def n_words(text):
+              return len(re.findall(r"\w+", text, re.UNICODE))
+
+
+          def plausible(a, sr, text):
+              if a.size == 0 or not np.isfinite(a).all():
+                  return False
+              if float(np.abs(a).max()) < 0.01:
+                  return False
+              dur = len(a) / float(sr)
+              w = max(1, n_words(text))
+              return max(0.15, 0.08 * w) <= dur <= 0.9 * w + 2.5
+
+
+          def split_text(text):
+              """Tách câu dài thành các đoạn <= MAX_CHARS."""
+              if len(text) <= MAX_CHARS:
+                  return [text]
+              parts = re.split(r"(?<=[.!?;:,])\s+", text)
+              segs, cur = [], ""
+              for p in parts:
+                  if cur and len(cur) + 1 + len(p) > MAX_CHARS:
+                      segs.append(cur)
+                      cur = p
+                  else:
+                      cur = (cur + " " + p).strip()
+              if cur:
+                  segs.append(cur)
+              final = []
+              for s in segs:
+                  while len(s) > int(MAX_CHARS * 1.5):
+                      cut = s.rfind(" ", 0, MAX_CHARS)
+                      cut = cut if cut > 0 else MAX_CHARS
+                      final.append(s[:cut].strip())
+                      s = s[cut:].strip()
+                  if s:
+                      final.append(s)
+              out = []
+              for s in final:
+                  s = s.strip(" ,;:")
+                  if not s:
+                      continue
+                  if not s.endswith((".", "!", "?")):
+                      s += "."
+                  out.append(s)
+              return out
+
+
+          def synth(text, seed):
+              import torch
+              torch.manual_seed(seed)  # cố định ngẫu nhiên -> chạy lại cho kết quả giống nhau
+              audio, sr = get_tts().synthesize(
+                  text, reference_audio=tc.REF_WAV,
+                  noise_scale=NOISE_SCALE, noise_scale_w=NOISE_SCALE_W,
+                  length_scale=LENGTH_SCALE)
+              return tc.to_sr(audio, sr)
+
+
+          def process(job):
+              i, text = job
+              out = f"chunks/c_{i}.mp3"
+              t_all = time.time()
+              try:
+                  segs = split_text(text)
+                  gap = np.zeros(int(tc.SR * GAP_MS / 1000.0), np.float32)
+                  pieces = []
+                  for k, s in enumerate(segs):
+                      a = synth(s, SEED + i * 100 + k)
+                      if a.size == 0:
+                          return i, text, False, f"doan {k} rong", time.time() - t_all, 0.0
+                      if k > 0 and gap.size:
+                          pieces.append(gap)
+                      pieces.append(a)
+                  a = np.concatenate(pieces).astype(np.float32)
+                  dur = len(a) / float(tc.SR)
+                  if not plausible(a, tc.SR, text):
+                      return i, text, False, f"bat thuong (dur={dur:.2f}s, {n_words(text)} tu)", time.time() - t_all, dur
+                  tc.encode_mp3(a, out)
+                  if os.path.getsize(out) == 0:
+                      raise RuntimeError("Empty mp3")
+                  return i, text, True, "", time.time() - t_all, dur
+              except Exception as e:
+                  if os.path.exists(out):
+                      os.remove(out)
+                  return i, text, False, repr(e), time.time() - t_all, 0.0
+
+
+          def main():
+              if not os.path.exists(VTT_PATH):
+                  print(f"Missing {VTT_PATH}")
+                  sys.exit(1)
+              if not os.path.exists(tc.REF_WAV):
+                  print(f"Missing {tc.REF_WAV}")
+                  sys.exit(1)
+              vtt = webvtt.read(VTT_PATH)
+              os.makedirs("chunks", exist_ok=True)
+              total = len(vtt)
+              log(f"[V-TTS] procs={PROCS} x threads={THREADS} | max_chars={MAX_CHARS} | "
+                  f"noise={NOISE_SCALE}/{NOISE_SCALE_W} | length_scale={LENGTH_SCALE} | cues={total}")
+
+              jobs = []
+              for i, c in enumerate(vtt):
+                  text = normalize_for_tts(c.text)
+                  if not text or text == ".":
+                      continue
+                  jobs.append((i, text))
+              ERROR_THRESHOLD = max(1, int(len(jobs) * ERROR_RATIO))
+              log(f"[V-TTS] jobs={len(jobs)} | Dung neu loi >= {ERROR_THRESHOLD}/{len(jobs)} doan")
+
+              failed = []
+              made = 0
+              audio_sec = 0.0
+              ctx = mp.get_context("spawn")
+              with ctx.Pool(processes=PROCS) as pool:
+                  for n, res in enumerate(pool.imap_unordered(process, jobs, chunksize=1), 1):
+                      i, text, ok, msg, took, dur = res
+                      if ok:
+                          made += 1
+                          audio_sec += dur
+                      else:
+                          failed.append((i, text))
+                          log(f"c{i} THAT BAI -> bo qua | tong {took:.1f}s | {msg} | [{n}/{len(jobs)}]")
+                      if n % 10 == 0 or n == len(jobs):
+                          el = time.time() - T0
+                          eta = (len(jobs) - n) / (n / el) / 60 if n else 0
+                          log(f"[TIEN DO] {n}/{len(jobs)} | ok={made} | loi={len(failed)} | "
+                              f"audio={audio_sec / 60:.1f} phut | RTF={el / max(audio_sec, 1):.2f} | "
+                              f"con lai ~{eta:.0f} phut")
+
+              failed.sort()
+              failed_count = len(failed)
+              print(f"Tổng số đoạn lỗi: {failed_count}")
+              for i, t in failed:
+                  print(f"  - doan {i}: {t!r}")
+              if failed_count > ERROR_THRESHOLD:
+                  print(f"Phát hiện {failed_count} đoạn lỗi (vượt ngưỡng {ERROR_THRESHOLD}). Dừng Workflow!")
+                  sys.exit(1)
+              with open("count.txt", "w") as f:
+                  f.write(str(total))
+              print(f"[DONE] Generated {total} TTS chunks (V-TTS ok={made}, loi={failed_count})")
+
+
+          if __name__ == "__main__":
+              main()
+          EOF
+          python3 tts_run.py
+
+      # ============================================================
+      # ĐÓNG GÓI {slug}-AUDIO.zip (toàn bộ chunks/c_*.mp3, tên = chỉ số cue trong vtt)
+      # ============================================================
+      - name: Pack AUDIO zip (all TTS mp3) and upload to Pixeldrain
+        id: pixel
+        env:
+          PD_KEY: ${{ secrets.PIXELDRAIN_API_KEY }}
+        run: |
+          set -euo pipefail
+          [ -n "$PD_KEY" ] || { echo '::error::Missing GitHub secret PIXELDRAIN_API_KEY'; exit 1; }
+          N=$(ls chunks/c_*.mp3 2>/dev/null | wc -l)
+          [ "$N" -gt 0 ] || { echo '::error::Không có file mp3 nào để đóng gói'; exit 1; }
+          rm -rf pack && mkdir -p pack
+          cp chunks/c_*.mp3 pack/
+          ZIP="${SLUG}-AUDIO.zip"
+          rm -f "$ZIP"
+          (cd pack && zip -0 -q -r "../$ZIP" .)
+          unzip -tq "$ZIP"
+          SIZE=$(stat -c %s "$ZIP")
+          echo "ZIP: $ZIP = $N mp3, $((SIZE / 1048576)) MB"
+          ID=""
+          MAX=6
+          for attempt in $(seq 1 "$MAX"); do
+            echo "[UP] Pixeldrain attempt $attempt/$MAX"
+            rm -f work/pd_upload.json
+            code=$(curl -sS -T "$ZIP" -u ":$PD_KEY" \
+              -o work/pd_upload.json -w "%{http_code}" \
+              "https://pixeldrain.com/api/file/${ZIP}" || true)
+            echo "HTTP $code: $(head -c 300 work/pd_upload.json 2>/dev/null || true)"
+            if [ "$code" = "201" ] || [ "$code" = "200" ]; then
+              ID=$(jq -r '.id // empty' work/pd_upload.json)
+              [ -n "$ID" ] && break
+            fi
+            case "$code" in
+              401|403|413|422)
+                echo "::error::Pixeldrain từ chối (HTTP $code), không thử lại: $(head -c 300 work/pd_upload.json 2>/dev/null || true)"
+                exit 1 ;;
+            esac
+            [ "$attempt" -lt "$MAX" ] && sleep $(( attempt * 10 ))
+          done
+          [ -n "$ID" ] || { echo '::error::Upload Pixeldrain thất bại sau nhiều lần thử'; exit 1; }
+          info=$(curl -fsS --retry 5 --retry-delay 5 --retry-all-errors \
+            "https://pixeldrain.com/api/file/${ID}/info")
+          remote_size=$(jq -r '.size' <<<"$info")
+          echo "Pixeldrain ID=$ID | size=$remote_size (local=$SIZE)"
+          [ "$remote_size" = "$SIZE" ] || { echo '::error::Size trên Pixeldrain không khớp file local'; exit 1; }
+          echo "id=$ID" >> "$GITHUB_OUTPUT"
+          echo "AUDIO Link: https://pixeldrain.com/u/${ID}"
+
+      - name: Notify VPS (type=sub, pixel = AUDIO zip ID)
+        env:
+          AUDIO_ID: ${{ steps.pixel.outputs.id }}
+        run: |
+          set -euo pipefail
+          [ -n "$AUDIO_ID" ] || { echo '::error::Không có Pixeldrain AUDIO ID'; exit 1; }
+          curl -fsS --retry 5 --retry-delay 5 --retry-all-errors \
+            -G "https://cp.ssplay.net/bili.php" \
+            --data-urlencode "type=tts" \
+            --data-urlencode "slug=${SLUG}" \
+            --data-urlencode "pixel=${AUDIO_ID}"
+          echo
+          echo "Đã báo type=sub cho VPS (slug=${SLUG}, pixel=${AUDIO_ID})."
+          echo "Link cho workflow [3/4]: ${RAW_ID}-AUDIO-${SUB_ID}-${AUDIO_ID}"
