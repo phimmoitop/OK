@@ -1,8 +1,4 @@
-name: "NEW [02/04] SUB → TTS (V-TTS clone giọng)"
-
-# LƯU Ý GIẤY PHÉP: V-TTS dùng CC BY-NC 4.0 (chỉ phi thương mại, dùng thương mại
-# cần xin phép tác giả bằng văn bản). Chỉ clone giọng của chính bạn hoặc giọng
-# bạn có quyền sử dụng.
+name: "NEW [02/04] SUB → TTS Clone"
 
 on:
   workflow_dispatch:
@@ -436,6 +432,17 @@ jobs:
               return 10 ** 9
 
 
+          def mem_total_mb():
+              try:
+                  with open("/proc/meminfo") as f:
+                      for line in f:
+                          if line.startswith("MemTotal:"):
+                              return int(line.split()[1]) // 1024
+              except Exception:
+                  pass
+              return 0
+
+
           def rss_mb():
               try:
                   with open("/proc/self/status") as f:
@@ -606,6 +613,8 @@ jobs:
                   f"(hoac rss > {MAX_RSS_MB}MB) | max_chars={MAX_CHARS} | "
                   f"noise={NOISE_SCALE}/{NOISE_SCALE_W} | length_scale={LENGTH_SCALE} | cues={total}")
 
+              log(f"[RAM] luc bat dau: trong={mem_avail_mb()}MB / tong={mem_total_mb()}MB")
+
               jobs = []
               for i, c in enumerate(vtt):
                   text = normalize_for_tts(c.text)
@@ -709,10 +718,10 @@ jobs:
                           eta = (len(jobs) - n) / (n / el) / 60 if n else 0
                           log(f"[TIEN DO] {n}/{len(jobs)} | ok={made} | loi={len(failed)} | "
                               f"audio={audio_sec / 60:.1f} phut | RTF={el / max(audio_sec, 1):.2f} | "
-                              f"reset={resets} | ram_trong={mem_avail_mb()}MB | con lai ~{eta:.0f} phut")
+                              f"reset={resets} | con lai ~{eta:.0f} phut")
                   if reason:
                       resets += 1
-                      log(f"[RESET] worker {wid} khoi dong lai vi {reason}")
+                      log(f"[RESET] worker {wid} khoi dong lai vi {reason} | ram_trong={mem_avail_mb()}MB")
                       p = procs.pop(wid, None)
                       if p is not None:
                           p.join(timeout=20)
@@ -740,16 +749,6 @@ jobs:
           if __name__ == "__main__":
               main()
           EOF
-
-          # Giám sát RAM/CPU mỗi 20s vào log, để biết runner có bị quá tải/hết RAM trước khi bị hủy không
-          (
-            while true; do
-              echo "[MON] $(free -m | awk '/Mem:/{printf "ram_used=%dMB ram_avail=%dMB", $3, $7}') load=$(cut -d' ' -f1 /proc/loadavg) disk_free=$(df -m . | awk 'NR==2{print $4}')MB | top: $(ps -eo rss,comm --sort=-rss | awk 'NR>1 && NR<=4{printf "%s=%dMB ", $2, $1/1024}')"
-              sleep 20
-            done
-          ) &
-          MON_PID=$!
-          trap 'kill $MON_PID 2>/dev/null || true' EXIT
 
           nice -n 5 python3 tts_run.py
 
