@@ -35,6 +35,7 @@ jobs:
       # ---- Hiệu năng (runner miễn phí ~4 nhân: PROCS x THREADS nên <= 4) ----
       TTS_PROCS: "2"               # số tiến trình chạy song song (mỗi tiến trình nạp 1 model)
       TORCH_THREADS: "2"           # số luồng CPU của mỗi tiến trình
+      TTS_RECYCLE: "40"            # mỗi tiến trình khởi động lại sau N câu để giải phóng RAM (chống rò rỉ)
       # ---- Chất lượng / giọng đọc ----
       TTS_MAX_CHARS: "150"         # câu dài hơn sẽ được tách nhỏ rồi ghép lại
       TTS_GAP_MS: "120"            # khoảng lặng giữa các đoạn khi tách câu dài
@@ -400,6 +401,7 @@ jobs:
           VTT_PATH = "work/vietnamese.vtt"
           PROCS = max(1, int(os.environ.get("TTS_PROCS", "2")))
           THREADS = max(1, int(os.environ.get("TORCH_THREADS", "2")))
+          RECYCLE = max(1, int(os.environ.get("TTS_RECYCLE", "40")))
           MAX_CHARS = max(60, int(os.environ.get("TTS_MAX_CHARS", "150")))
           GAP_MS = max(0, int(os.environ.get("TTS_GAP_MS", "120")))
           NOISE_SCALE = float(os.environ.get("TTS_NOISE_SCALE", "0.667"))
@@ -548,7 +550,7 @@ jobs:
               vtt = webvtt.read(VTT_PATH)
               os.makedirs("chunks", exist_ok=True)
               total = len(vtt)
-              log(f"[V-TTS] procs={PROCS} x threads={THREADS} | max_chars={MAX_CHARS} | "
+              log(f"[V-TTS] procs={PROCS} x threads={THREADS} | recycle={RECYCLE} | max_chars={MAX_CHARS} | "
                   f"noise={NOISE_SCALE}/{NOISE_SCALE_W} | length_scale={LENGTH_SCALE} | cues={total}")
 
               jobs = []
@@ -564,7 +566,8 @@ jobs:
               made = 0
               audio_sec = 0.0
               ctx = mp.get_context("spawn")
-              with ctx.Pool(processes=PROCS) as pool:
+              # Tiến trình con tự khởi động lại sau RECYCLE câu để trả RAM (V-TTS rò rỉ bộ nhớ)
+              with ctx.Pool(processes=PROCS, maxtasksperchild=RECYCLE) as pool:
                   for n, res in enumerate(pool.imap_unordered(process, jobs, chunksize=1), 1):
                       i, text, ok, msg, took, dur = res
                       if ok:
