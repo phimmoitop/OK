@@ -1,4 +1,8 @@
-name: "NEW [02/04] SUB → TTS Clone"
+name: "NEW [02/04] SUB → TTS (V-TTS clone giọng)"
+
+# LƯU Ý GIẤY PHÉP: V-TTS dùng CC BY-NC 4.0 (chỉ phi thương mại, dùng thương mại
+# cần xin phép tác giả bằng văn bản). Chỉ clone giọng của chính bạn hoặc giọng
+# bạn có quyền sử dụng.
 
 on:
   workflow_dispatch:
@@ -29,7 +33,8 @@ jobs:
       PYTHONPATH: ${{ github.workspace }}/vtts
       # ---- Giọng mẫu để clone ----
       REF_URL: "https://raw.githubusercontent.com/phimmoitop/OK/main/tts.mp3"
-      REF_MAX_SEC: "10"            # V-TTS khuyến nghị mẫu 3-10 giây, sạch, 1 người nói
+      REF_PREPROCESS: "0"          # 0 = dùng nguyên file mẫu gốc như Space (khuyến nghị); 1 = cắt lặng/cắt ngắn/chuẩn hóa
+      REF_MAX_SEC: "10"            # chỉ dùng khi REF_PREPROCESS=1 (và cho bản so sánh A/B)
       # ---- Hiệu năng (runner miễn phí ~4 nhân: PROCS x THREADS nên <= 4) ----
       TTS_PROCS: "2"               # số tiến trình chạy song song (mỗi tiến trình nạp 1 model)
       TORCH_THREADS: "2"           # số luồng CPU của mỗi tiến trình
@@ -84,13 +89,18 @@ jobs:
           cat > tts_common.py <<'EOF'
           import glob
           import os
+          import re
           from fractions import Fraction
 
           import av
           import numpy as np
 
           SR = 24000                    # V-TTS xuất 24 kHz -> giữ nguyên, không resample
-          REF_WAV = "work/ref.wav"      # giọng mẫu đã xử lý (mono, 24 kHz)
+          REF_RAW = "work/ref_raw.mp3"  # file giọng mẫu gốc, giữ nguyên (giống cách Space của V-TTS dùng)
+          REF_PROC = "work/ref_proc.wav"  # bản đã xử lý (cắt lặng, cắt ngắn, chuẩn hóa) - chỉ dùng để so sánh A/B
+          # Giọng mẫu đang dùng: step "Download reference voice" ghi đường dẫn vào work/ref_path.txt
+          REF_WAV = (open("work/ref_path.txt").read().strip()
+                     if os.path.exists("work/ref_path.txt") else REF_RAW)
 
 
           def decode_audio(src):
@@ -134,23 +144,45 @@ jobs:
               c.close()
 
 
-          def load_cloner(ref_path=REF_WAV, threads=None):
-              """Nạp V-TTS zero-shot, trích embedding giọng mẫu MỘT lần rồi dùng lại cho mọi câu."""
+          def pick_checkpoint():
+              """Ưu tiên G_175000.pth (checkpoint mà Space dùng); nếu không có thì lấy số bước lớn nhất."""
+              cks = glob.glob("pretrained/zeroshot/G_*.pth")
+              if not cks:
+                  raise FileNotFoundError("Thiếu pretrained/zeroshot/G_*.pth")
+              pref = "pretrained/zeroshot/G_175000.pth"
+              if pref in cks:
+                  return pref
+
+              def step(p):
+                  m = re.search(r"G_(\d+)\.pth$", p)
+                  return int(m.group(1)) if m else -1
+
+              return max(cks, key=step)
+
+
+          def set_reference(tts, ref_path):
+              """Trích embedding giọng mẫu MỘT lần rồi dùng lại cho mọi câu (synthesize() gọi extract_embeddings mỗi câu)."""
+              emb = type(tts).extract_embeddings(tts, ref_path)
+              tts.extract_embeddings = lambda _path, _e=emb: _e
+              return emb
+
+
+          def load_cloner(ref_path=None, threads=None):
+              """Nạp V-TTS zero-shot + giọng mẫu."""
               import torch
+              ref_path = ref_path or REF_WAV
               if threads:
                   torch.set_num_threads(int(threads))
-              ckpts = sorted(glob.glob("pretrained/zeroshot/G_*.pth"))
-              if not ckpts or not os.path.exists("pretrained/zeroshot/config.json"):
-                  raise FileNotFoundError("Thiếu pretrained/zeroshot (checkpoint/config)")
+              ckpt = pick_checkpoint()
+              if not os.path.exists("pretrained/zeroshot/config.json"):
+                  raise FileNotFoundError("Thiếu pretrained/zeroshot/config.json")
               if not os.path.exists("pretrained/hasp/pytorch_model.bin"):
                   raise FileNotFoundError("Thiếu pretrained/hasp/pytorch_model.bin (speaker encoder)")
               from v_tts import ZeroShotTTS
-              tts = ZeroShotTTS(checkpoint_path=ckpts[-1],
+              tts = ZeroShotTTS(checkpoint_path=ckpt,
                                 config_path="pretrained/zeroshot/config.json",
                                 device="cpu")
-              emb = tts.extract_embeddings(ref_path)
-              # synthesize() gọi self.extract_embeddings() mỗi câu -> thay bằng bản đã cache
-              tts.extract_embeddings = lambda _path, _e=emb: _e
+              set_reference(tts, ref_path)
               return tts
 
 
@@ -210,12 +242,27 @@ jobs:
           import soundfile as sf
           import tts_common as tc
 
-          a = tc.decode_audio("work/ref_raw.mp3")
+          # Đọc đúng kiểu V-TTS / Space đọc mẫu: nguyên file, giữ tần số gốc, gộp mono
+          use = tc.REF_RAW
+          try:
+              import librosa
+              y, sr0 = librosa.load(tc.REF_RAW, sr=None)
+              dur, peak = len(y) / sr0, float(np.abs(y).max())
+              print(f"[REF] file gốc: {dur:.1f}s | {sr0} Hz | peak={peak:.3f}")
+              if dur < 1.0 or peak < 0.005:
+                  print("::error::Giọng mẫu quá ngắn hoặc gần như im lặng"); sys.exit(1)
+              if dur < 3.0:
+                  print(f"::warning::Giọng mẫu chỉ {dur:.1f}s (nên 3-10s)")
+          except SystemExit:
+              raise
+          except Exception as e:
+              print(f"::warning::librosa không đọc được file gốc ({e!r}), dùng bản chuyển sang wav")
+              use = tc.REF_PROC
+
+          # Bản "đã xử lý" (cắt lặng đầu/cuối, tối đa REF_MAX_SEC, chuẩn hóa đỉnh) - dùng để so sánh A/B
+          a = tc.decode_audio(tc.REF_RAW)
           if a.size == 0:
               print("::error::Không giải mã được tts.mp3 (có đúng là file audio không?)"); sys.exit(1)
-          print(f"[REF] gốc: {len(a) / tc.SR:.1f}s")
-
-          # Cắt lặng đầu/cuối theo năng lượng từng khung 20ms
           win = int(tc.SR * 0.02)
           n = len(a) // win
           if n > 0:
@@ -223,21 +270,19 @@ jobs:
               idx = np.where(rms > 0.1 * rms.max())[0]
               if idx.size:
                   a = a[idx[0] * win:(idx[-1] + 1) * win]
-
           max_sec = float(os.environ.get("REF_MAX_SEC", "10"))
           if len(a) / tc.SR > max_sec:
               a = a[:int(max_sec * tc.SR)]
-          dur = len(a) / tc.SR
-          peak = float(np.abs(a).max())
-          if dur < 1.0 or peak < 0.005:
-              print("::error::Giọng mẫu quá ngắn hoặc gần như im lặng"); sys.exit(1)
-          if dur < 3.0:
-              print(f"::warning::Giọng mẫu chỉ {dur:.1f}s (nên 3-10s), chất lượng clone có thể kém")
-          a = (a / peak * 0.95).astype(np.float32)
-          sf.write(tc.REF_WAV, a, tc.SR, subtype="PCM_16")
-          print(f"[REF] dùng {dur:.1f}s -> {tc.REF_WAV}")
-          PY
+          a = (a / max(float(np.abs(a).max()), 1e-6) * 0.95).astype(np.float32)
+          sf.write(tc.REF_PROC, a, tc.SR, subtype="PCM_16")
+          print(f"[REF] bản đã xử lý (chỉ để so sánh): {len(a) / tc.SR:.1f}s -> {tc.REF_PROC}")
 
+          # REF_PREPROCESS=1 -> dùng bản đã xử lý; mặc định 0 -> dùng nguyên file gốc như Space
+          if os.environ.get("REF_PREPROCESS", "0") == "1":
+              use = tc.REF_PROC
+          open("work/ref_path.txt", "w").write(use)
+          print(f"[REF] giọng mẫu sẽ dùng: {use}")
+          PY
 
       # Tải trọng số model (dùng cache nếu có) + chạy thử clone 1 câu: lỗi thì dừng ngay
       - name: Download model weights + smoke test clone
@@ -296,25 +341,48 @@ jobs:
                               filename="pytorch_model.bin", local_dir="pretrained/hasp")
           os.system("ls -lhR pretrained | head -30")
 
+          import torch
           import tts_common as tc
           t0 = time.time()
           tts = tc.load_cloner(tc.REF_WAV, os.environ.get("TORCH_THREADS", "2"))
-          print(f"[MODEL] nạp xong sau {time.time() - t0:.1f}s")
+          print(f"[MODEL] nạp xong sau {time.time() - t0:.1f}s | checkpoint={tc.pick_checkpoint()} | giọng mẫu={tc.REF_WAV}")
 
           text = "Xin chào các bạn, đây là giọng nói được nhân bản từ file mẫu. Hôm nay trời đẹp quá."
-          t1 = time.time()
-          audio, sr = tts.synthesize(text, reference_audio=tc.REF_WAV)
-          took = time.time() - t1
-          a = tc.to_sr(audio, sr)
-          dur = len(a) / tc.SR
-          print(f"[SMOKE] sr={sr} | synth {took:.1f}s -> audio {dur:.2f}s | RTF={took / max(dur, 0.01):.2f} | peak={float(np.abs(a).max()):.3f}")
-          if dur < 0.5 or float(np.abs(a).max()) < 0.01 or not np.isfinite(a).all():
-              print("::error::Audio thử nghiệm rỗng/bất thường"); sys.exit(1)
-          tc.encode_mp3(a, "clone-sample.mp3")
-          b = tc.decode_audio("clone-sample.mp3")
-          print(f"[SMOKE] mp3 ok: {os.path.getsize('clone-sample.mp3')} bytes, decode lại {len(b) / tc.SR:.2f}s")
-          if len(b) / tc.SR < 0.5:
-              print("::error::Ghi MP3 lỗi"); sys.exit(1)
+
+          def make(ref, out):
+              emb = tc.set_reference(tts, ref)
+              torch.manual_seed(1)
+              t1 = time.time()
+              audio, sr = tts.synthesize(text, reference_audio=ref)
+              took = time.time() - t1
+              a = tc.to_sr(audio, sr)
+              dur = len(a) / tc.SR
+              print(f"[SMOKE] {out}: sr={sr} | synth {took:.1f}s -> audio {dur:.2f}s | RTF={took / max(dur, 0.01):.2f} | peak={float(np.abs(a).max()):.3f}")
+              if dur < 0.5 or float(np.abs(a).max()) < 0.01 or not np.isfinite(a).all():
+                  print("::error::Audio thử nghiệm rỗng/bất thường"); sys.exit(1)
+              tc.encode_mp3(a, out)
+              b = tc.decode_audio(out)
+              if len(b) / tc.SR < 0.5:
+                  print("::error::Ghi MP3 lỗi"); sys.exit(1)
+              return emb
+
+          # Tạo 2 bản cùng câu, cùng seed: giọng mẫu gốc (như Space) và giọng mẫu đã xử lý, để nghe so sánh
+          embs = {}
+          for name, ref in (("raw", tc.REF_RAW), ("processed", tc.REF_PROC)):
+              try:
+                  embs[name] = make(ref, f"clone-sample-{name}.mp3")
+              except SystemExit:
+                  raise
+              except Exception as e:
+                  print(f"::warning::Bản '{name}' lỗi: {e!r}")
+          if len(embs) == 2:
+              try:
+                  cos = torch.nn.functional.cosine_similarity
+                  sp = float(cos(embs["raw"][0].flatten(), embs["processed"][0].flatten(), dim=0))
+                  pr = float(cos(embs["raw"][1].flatten(), embs["processed"][1].flatten(), dim=0))
+                  print(f"[SMOKE] độ giống embedding giữa bản gốc và bản đã xử lý: speaker={sp:.3f} | prosody={pr:.3f} (1.0 = giống hệt)")
+              except Exception as e:
+                  print(f"[SMOKE] không tính được độ giống embedding: {e!r}")
           PY
       # Để bạn nghe thử giọng clone ngay sau khi chạy (tải ở mục Artifacts của lần chạy)
       - name: Upload clone sample (để nghe thử)
@@ -323,8 +391,9 @@ jobs:
         with:
           name: clone-sample
           path: |
-            clone-sample.mp3
-            work/ref.wav
+            clone-sample-raw.mp3
+            clone-sample-processed.mp3
+            work/ref_raw.mp3
           if-no-files-found: ignore
           retention-days: 7
 
