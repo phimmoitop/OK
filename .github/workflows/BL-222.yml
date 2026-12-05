@@ -1,4 +1,4 @@
-name: "OLD [2/4] SUB → TTS"
+name: "NEW [02/04] SUB → TTS Clone (ViZipVoice)"
 
 on:
   workflow_dispatch:
@@ -16,72 +16,159 @@ permissions:
   contents: read
 
 jobs:
-  prepare:
+  tts:
     runs-on: ubuntu-latest
     timeout-minutes: 360
     env:
       PYTHONUNBUFFERED: "1"
+      PYTHONWARNINGS: "ignore"
+      TORCH_CPP_LOG_LEVEL: "ERROR"
       LC_ALL: "C.UTF-8"
       LANG: "C.UTF-8"
       SLUG: ${{ inputs.slug }}
+      PYTHONPATH: ${{ github.workspace }}/ViZipvoice
+      # ---- Giọng mẫu để clone ----
+      REF_URL: "https://raw.githubusercontent.com/phimmoitop/OK/main/tts.mp3"
+      # Transcript CHÍNH XÁC của tts.mp3 (đúng từng chữ, có dấu câu). ViZipVoice dùng cặp "audio + text" làm prompt.
+      REF_TEXT: "Bạn mô tả giúp mình, giọng khác ở chỗ nào được không, cảm ơn bạn nhé, chúc mừng sinh nhật vui vẻ. Hôm nay cuối cùng cũng có thể làm điều mà mình mong muốn nhất rồi."
+      # ---- Hiệu năng (runner miễn phí ~4 nhân: PROCS x THREADS nên <= 4; mỗi tiến trình ~1.5 GB RAM) ----
+      TTS_PROCS: "4"               # số tiến trình chạy song song (mỗi tiến trình nạp 1 model)
+      TORCH_THREADS: "1"           # số luồng CPU của mỗi tiến trình
+      TTS_MIN_AVAIL_MB: "3000"     # RAM trống < ngưỡng này thì worker đã phình sẽ khởi động lại
+      TTS_MAX_RSS_MB: "6000"       # 1 worker vượt mức này thì khởi động lại bất kể RAM trống
+      # ---- Chất lượng / tốc độ ----
+      TTS_NUM_STEP: "16"           # số bước giải mã: càng thấp càng nhanh nhưng chất lượng giảm (thử 10-12 nếu cần nhanh)
+      TTS_SPEED: "1.0"             # >1.0 nói nhanh hơn, <1.0 nói chậm hơn
+      TTS_GUIDANCE: "1.0"
+      TTS_SEED: "1234"
+      TTS_ERROR_RATIO: "0.1"
+      TTS_LOWER: "0"               # 1 = ép chữ thường
+      TTS_CROSSFADE_MS: "80"
+      TTS_SILENCE_MS: "180"        # khoảng lặng giữa các câu trong cùng 1 cue
 
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v5
-        with:
-          persist-credentials: false
-
-      - name: Validate inputs
-        env:
-          LINK: ${{ inputs.link }}
-        run: |
-          set -euo pipefail
-          LINK="$(echo -n "$LINK" | tr -d '[:space:]')"
-          [[ "$LINK" =~ ^([A-Za-z0-9_-]+)-SUB-([A-Za-z0-9_-]+)$ ]] || { echo '::error::link phải có dạng RAWID-SUB-SUBID'; exit 1; }
-          RAW_ID="${BASH_REMATCH[1]}"
-          SUB_ID="${BASH_REMATCH[2]}"
-          [[ "$SLUG" =~ ^[A-Za-z0-9_-]{1,100}$ ]] || { echo '::error::slug chỉ được chứa A-Z a-z 0-9 _ -'; exit 1; }
-          echo "RAW_ID=$RAW_ID" >> "$GITHUB_ENV"
-          echo "SUB_ID=$SUB_ID" >> "$GITHUB_ENV"
-          echo "RAW=$RAW_ID | SUB=$SUB_ID"
-
       - name: Setup Python
         uses: actions/setup-python@v6
         with:
           python-version: "3.11"
 
-      - name: Install system packages
-        run: |
-          set -eux
-          sudo apt-get update
-          sudo apt-get install -y ffmpeg zip unzip jq
-
-      - name: Cache pip packages
+      - name: Cache pip + model weights
         uses: actions/cache@v4
         with:
-          path: ~/.cache/pip
-          key: pip-${{ runner.os }}-${{ hashFiles('.github/workflows/*.yml') }}
-          restore-keys: |
-            pip-${{ runner.os }}-
+          path: |
+            ~/.cache/pip
+            ~/.cache/huggingface
+          key: vizipvoice-${{ runner.os }}-py311-7c09abc-v1
 
-      - name: Install Python packages
+      - name: Install ViZipVoice + Python packages
         run: |
           set -eux
-          python -m pip install --upgrade pip
-          python -m pip install requests webvtt-py numpy
-          python3 <<'PY'
-          import numpy, requests, webvtt
-          print("ALL IMPORTS OK")
-          PY
+          python -m pip install --disable-pip-version-check \
+            torch==2.5.1 torchaudio==2.5.1 --index-url https://download.pytorch.org/whl/cpu
 
-      # ============================================================
-      # SMOKE TEST: PIXELDRAIN API KEY. Lỗi thì dừng ngay.
-      # ============================================================
-      - name: Test Pixeldrain API key (smoke test, stop early if it fails)
+          # Clone ViZipVoice đúng commit đã kiểm tra
+          git clone -q https://github.com/iamdinhthuan/ViZipvoice.git ViZipvoice
+          git -C ViZipvoice checkout -q 7c09abc215c775ea0c6377bd018e90aa45bddcc8
+
+          # Dependencies (bỏ torch/torchaudio đã cài bản CPU ở trên) + gói của workflow
+          grep -v -i -E '^(torch|torchaudio)([=<>~ ]|$)' ViZipvoice/requirements.txt > /tmp/req.txt
+          python -m pip install --disable-pip-version-check -r /tmp/req.txt webvtt-py av
+
+          # File helper dùng chung: đọc/ghi audio bằng PyAV
+          cat > tts_common.py <<'EOF'
+          import os
+          from fractions import Fraction
+
+          import av
+          import numpy as np
+
+          SR = 24000                      # ViZipVoice xuất 24 kHz
+          REF_RAW = "work/ref_raw.mp3"    # file giọng mẫu gốc
+          REF_WAV = "work/prompt.wav"     # bản wav mono 24 kHz (giữ nguyên độ dài, không cắt) dùng làm prompt
+          REF_TEXT = " ".join(os.environ.get("REF_TEXT", "").split())
+
+
+          def decode_audio(src):
+              """Đọc file audio bất kỳ -> float32 mono, SR Hz."""
+              c = av.open(src)
+              rs = av.AudioResampler(format="flt", layout="mono", rate=SR)
+              parts = []
+
+              def take(x):
+                  if x is None:
+                      return
+                  for f in (x if isinstance(x, list) else [x]):
+                      parts.append(f.to_ndarray().reshape(-1))
+
+              for frame in c.decode(audio=0):
+                  take(rs.resample(frame))
+              take(rs.resample(None))
+              c.close()
+              return np.concatenate(parts).astype(np.float32) if parts else np.zeros(0, np.float32)
+
+
+          def encode_mp3(arr, out_path):
+              """float32 mono (SR Hz) -> file MP3."""
+              arr = np.clip(np.asarray(arr, dtype=np.float32).reshape(-1), -1.0, 1.0)
+              c = av.open(out_path, "w", format="mp3")
+              st = c.add_stream("libmp3lame", rate=SR)
+              st.layout = "mono"
+              st.bit_rate = 128000
+              pos, block = 0, 4096
+              while pos < len(arr):
+                  blk = arr[pos:pos + block]
+                  fr = av.AudioFrame.from_ndarray(blk.reshape(1, -1), format="flt", layout="mono")
+                  fr.sample_rate = SR
+                  fr.time_base = Fraction(1, SR)
+                  fr.pts = pos
+                  for p in st.encode(fr):
+                      c.mux(p)
+                  pos += len(blk)
+              for p in st.encode(None):
+                  c.mux(p)
+              c.close()
+
+
+          def read_wav_mono(path):
+              """Đọc wav -> (float32 mono, sample_rate)."""
+              import soundfile as sf
+              a, sr = sf.read(path, dtype="float32", always_2d=True)
+              return a.mean(axis=1).astype(np.float32), int(sr)
+
+
+          def to_sr(audio, sr):
+              """Đưa audio về SR nếu model xuất tần số khác."""
+              audio = np.asarray(audio, dtype=np.float32).reshape(-1)
+              if int(sr) == SR:
+                  return audio
+              from math import gcd
+              from scipy.signal import resample_poly
+              g = gcd(SR, int(sr))
+              return resample_poly(audio, SR // g, int(sr) // g).astype(np.float32)
+          EOF
+          python3 -c "import av, webvtt, numpy, torch, soundfile, tts_common; from zipvoice.vizipvoice import ViZipVoiceTTS; print('torch', torch.__version__, '| ALL IMPORTS OK')"
+
+      # Validate input + smoke test Pixeldrain key: lỗi thì dừng ngay
+      - name: Validate inputs + Pixeldrain smoke test
         env:
+          LINK: ${{ inputs.link }}
           PD_KEY: ${{ secrets.PIXELDRAIN_API_KEY }}
         run: |
           set -euo pipefail
+          for c in curl jq zip unzip; do
+            command -v "$c" >/dev/null || { echo "::error::Runner thiếu '$c' (thêm: sudo apt-get install -y $c)"; exit 1; }
+          done
+          [[ "$SLUG" =~ ^[A-Za-z0-9_-]{1,100}$ ]] || { echo '::error::slug chỉ được chứa A-Z a-z 0-9 _ -'; exit 1; }
+          case "$REF_TEXT" in
+            *ĐIỀN_TRANSCRIPT*|"") echo '::error::Chưa điền REF_TEXT (transcript của tts.mp3) ở đầu file workflow'; exit 1 ;;
+          esac
+          LINK="$(echo -n "$LINK" | tr -d '[:space:]')"
+          [[ "$LINK" =~ ^([A-Za-z0-9_-]+)-SUB-([A-Za-z0-9_-]+)$ ]] || { echo '::error::link phải có dạng RAWID-SUB-SUBID'; exit 1; }
+          RAW_ID="${BASH_REMATCH[1]}"
+          SUB_ID="${BASH_REMATCH[2]}"
+          echo "RAW_ID=$RAW_ID" >> "$GITHUB_ENV"
+          echo "SUB_ID=$SUB_ID" >> "$GITHUB_ENV"
+          echo "RAW=$RAW_ID | SUB zip=$SUB_ID"
           [ -n "$PD_KEY" ] || { echo '::error::Missing GitHub secret PIXELDRAIN_API_KEY'; exit 1; }
           code=$(curl -s -o /tmp/pd_user.json -w "%{http_code}" --retry 3 --retry-all-errors \
             -u ":$PD_KEY" "https://pixeldrain.com/api/user" || true)
@@ -90,149 +177,202 @@ jobs:
           can_upload=$(jq -r '.can_upload // true' /tmp/pd_user.json)
           echo "Pixeldrain user: $(jq -r '.username' /tmp/pd_user.json) | can_upload=$can_upload"
           [ "$can_upload" != "false" ] || { echo '::error::Tài khoản Pixeldrain chưa được phép upload (cần xác minh email)'; exit 1; }
-
-      - name: Prepare directories
-        run: |
-          set -eux
-          mkdir -p work output chunks dl_sub
-
-      - name: Create Pixeldrain download helper
-        run: |
-          cat > pd_get.sh <<'SH'
-          # usage: pd_get <pixeldrain_id> <out_file> <zip|video>
-          pd_get() {
-            local ID="$1" OUT="$2" KIND="$3"
-            local AUTH=()
-            [ -n "${PD_KEY:-}" ] && AUTH=(-u ":$PD_KEY")
-            local info want size avail
-            info=$(curl -fsS --retry 5 --retry-delay 5 --retry-all-errors "${AUTH[@]}" "https://pixeldrain.com/api/file/${ID}/info" || true)
-            [ -n "$info" ] || { echo "::error::Không lấy được thông tin file '$ID' (sai ID / file đã bị xóa?)"; return 1; }
-            want=$(jq -r '.hash_sha256 // empty' <<<"$info" 2>/dev/null || true)
-            size=$(jq -r '.size // 0' <<<"$info" 2>/dev/null || echo 0)
-            avail=$(jq -r '.availability // empty' <<<"$info" 2>/dev/null || true)
-            echo "[GET] id=$ID name=$(jq -r '.name' <<<"$info") size=$((size / 1024)) KB sha256=${want:-?}"
-            [ -z "$avail" ] || echo "::warning::Pixeldrain báo file bị hạn chế: $avail"
-            _ok() {
-              [ -s "$OUT" ] || return 1
-              if [ -n "$want" ]; then
-                [ "$(sha256sum "$OUT" | cut -d' ' -f1)" = "$want" ]
-              elif [ "$KIND" = "zip" ]; then
-                unzip -tq "$OUT" >/dev/null 2>&1
-              else
-                local d; d=$(ffprobe -v error -show_entries format=duration -of csv=p=0 "$OUT" 2>/dev/null || true)
-                [ -n "$d" ] && [ "$d" != "N/A" ]
-              fi
-            }
-            local ok=0 attempt
-            for attempt in $(seq 1 10); do
-              if _ok; then ok=1; break; fi
-              if [ -f "$OUT" ] && [ "$size" -gt 0 ] && [ "$(stat -c %s "$OUT")" -ge "$size" ]; then
-                echo "::warning::$OUT đủ dung lượng nhưng sai, tải lại từ đầu."
-                rm -f "$OUT"
-              fi
-              echo "[GET $OUT] attempt $attempt/10"
-              curl -fL --retry 5 --retry-delay 5 --retry-all-errors -C - "${AUTH[@]}" \
-                "https://pixeldrain.com/api/file/${ID}?download" -o "$OUT" \
-                || echo "::warning::curl lỗi lần $attempt, thử tiếp (resume)."
-              sleep 3
-            done
-            if [ "$ok" -ne 1 ] && _ok; then ok=1; fi
-            [ "$ok" -eq 1 ] || { echo "::error::Không tải được file '$ID' hợp lệ sau 10 lần thử."; return 1; }
-            echo "[OK] $OUT hợp lệ"
-          }
-          SH
+          mkdir -p work chunks dl tmpwav
 
       # ============================================================
-      # TẢI SUB.zip TỪ ID Ở SAU -SUB-; CHỈ DÙNG VTT ĐỂ TẠO TTS
+      # TẢI GIỌNG MẪU (tts.mp3) -> work/prompt.wav (mono 24 kHz, giữ nguyên độ dài để khớp transcript)
       # ============================================================
-      - name: Download SUB zip and extract subtitle
+      - name: Download reference voice (tts.mp3)
+        run: |
+          set -euo pipefail
+          curl -fL --retry 5 --retry-delay 3 --retry-all-errors "$REF_URL" -o work/ref_raw.mp3 \
+            || { echo "::error::Không tải được giọng mẫu từ $REF_URL (repo phải public, đúng nhánh/tên file)"; exit 1; }
+          [ -s work/ref_raw.mp3 ] || { echo '::error::File giọng mẫu rỗng'; exit 1; }
+          ls -l work/ref_raw.mp3
+          python3 <<'PY'
+          import sys
+          import numpy as np
+          import soundfile as sf
+          import tts_common as tc
+
+          a = tc.decode_audio(tc.REF_RAW)
+          if a.size == 0:
+              print("::error::Không giải mã được tts.mp3 (có đúng là file audio không?)"); sys.exit(1)
+          dur, peak = len(a) / tc.SR, float(np.abs(a).max())
+          print(f"[REF] {dur:.1f}s | peak={peak:.3f}")
+          if dur < 1.0 or peak < 0.005:
+              print("::error::Giọng mẫu quá ngắn hoặc gần như im lặng"); sys.exit(1)
+          if dur < 3.0:
+              print(f"::warning::Giọng mẫu chỉ {dur:.1f}s (nên 3-10s)")
+          if dur > 12.0:
+              print(f"::warning::Giọng mẫu dài {dur:.1f}s: ViZipVoice sẽ chạy chậm hơn và có thể kém chất lượng (nên <= 10s)")
+          sf.write(tc.REF_WAV, a, tc.SR, subtype="PCM_16")
+          print(f"[REF] transcript ({len(tc.REF_TEXT.split())} từ): {tc.REF_TEXT}")
+          print(f"[REF] prompt wav -> {tc.REF_WAV}")
+          PY
+
+      # Tải trước trọng số model (dùng cache nếu có) để các tiến trình song song không tải tranh nhau
+      - name: Prefetch model weights
+        run: |
+          python3 <<'PY'
+          from huggingface_hub import hf_hub_download
+          from zipvoice.vizipvoice import _download_model_files, DEFAULT_REPO_ID
+          ck, cfg, tok = _download_model_files(DEFAULT_REPO_ID, None, "latest")
+          print("[HF] checkpoint:", ck)
+          for f in ("config.yaml", "pytorch_model.bin"):
+              try:
+                  hf_hub_download("charactr/vocos-mel-24khz", f)
+              except Exception as e:
+                  print(f"::warning::Không tải trước được vocoder {f}: {e!r} (worker sẽ tự tải)")
+          PY
+
+      # ============================================================
+      # TẢI {slug}-SUB.zip -> chỉ lấy vietnamese.vtt (cho TTS)
+      # ============================================================
+      - name: Download SUB zip from Pixeldrain and extract
         timeout-minutes: 60
         env:
           PD_KEY: ${{ secrets.PIXELDRAIN_API_KEY }}
         run: |
           set -euo pipefail
-          source pd_get.sh
-          pd_get "$SUB_ID" sub.zip zip
-          unzip -o -q sub.zip -d dl_sub
-          [ -s dl_sub/vietnamese.vtt ] || { echo '::error::SUB zip không có vietnamese.vtt'; exit 1; }
-          mv dl_sub/vietnamese.vtt work/vietnamese.vtt
-          [ -s dl_sub/vietnamese.srt ] && cp dl_sub/vietnamese.srt work/vietnamese.srt || true
-          rm -rf dl_sub sub.zip
+          AUTH=()
+          [ -n "${PD_KEY:-}" ] && AUTH=(-u ":$PD_KEY")
+
+          DL_URL="https://pixeldrain.com/api/file/${SUB_ID}?download"
+          INFO_URL="https://pixeldrain.com/api/file/${SUB_ID}/info"
+
+          info=$(curl -fsS --retry 5 --retry-delay 5 --retry-all-errors "${AUTH[@]}" "$INFO_URL" || true)
+          [ -n "$info" ] || { echo "::error::Không lấy được thông tin file SUB '$SUB_ID' (sai ID / file đã bị xóa?)"; exit 1; }
+          want=$(jq -r '.hash_sha256 // empty' <<<"$info" 2>/dev/null || true)
+          size=$(jq -r '.size // 0' <<<"$info" 2>/dev/null || echo 0)
+          echo "[SUB] id=$SUB_ID name=$(jq -r '.name' <<<"$info") size=$((size / 1024)) KB sha256=${want:-?}"
+
+          is_ok() {
+            [ -s sub.zip ] || return 1
+            if [ -n "$want" ]; then
+              [ "$(sha256sum sub.zip | cut -d' ' -f1)" = "$want" ]
+            else
+              unzip -tq sub.zip >/dev/null 2>&1
+            fi
+          }
+
+          ok=0
+          for attempt in $(seq 1 10); do
+            if is_ok; then ok=1; break; fi
+            if [ -f sub.zip ] && [ "$size" -gt 0 ] && [ "$(stat -c %s sub.zip)" -ge "$size" ]; then
+              echo "::warning::sub.zip đủ dung lượng nhưng sai, tải lại từ đầu."
+              rm -f sub.zip
+            fi
+            echo "[GET SUB] attempt $attempt/10"
+            curl -fL --retry 5 --retry-delay 5 --retry-all-errors -C - "${AUTH[@]}" \
+              "$DL_URL" -o sub.zip \
+              || echo "::warning::curl lỗi lần $attempt, thử tiếp (resume)."
+            sleep 3
+          done
+          if [ "$ok" -ne 1 ] && is_ok; then ok=1; fi
+          [ "$ok" -eq 1 ] || { echo "::error::Không tải được file SUB '$SUB_ID' hợp lệ sau 10 lần thử."; exit 1; }
+          echo "[OK] sub.zip hợp lệ"
+
+          unzip -o -q sub.zip vietnamese.vtt -d dl || { echo "::error::SUB zip thiếu vietnamese.vtt (có chắc ID là {slug}-SUB.zip của bước 1?)"; exit 1; }
+          [ -s dl/vietnamese.vtt ] || { echo '::error::vietnamese.vtt rỗng'; exit 1; }
+          mv dl/vietnamese.vtt work/
+          rm -rf dl sub.zip
           ls -lh work/
 
-      - name: TTS Generation (Revid TTS API + Vietnamese VTT)
-        env:
-          REVID_API_KEYS: ${{ secrets.REVID_API_KEYS }}   # mỗi dòng 1 key
-          REVID_VOICE_ID: "3001"
-          REVID_LANGUAGE: "vi-VN"
-          REVID_RATE: "0%"
-          TTS_SPEEDUP: "1.0"
-          TTS_WORKERS: "4"
-          TTS_MAX_RETRIES: "10"
-          TTS_TIMEOUT: "200"
-          TTS_HEARTBEAT: "30"
-          TTS_ERROR_RATIO: "0.1"
+      - name: TTS Generation (ViZipVoice clone + Vietnamese VTT)
         run: |
-          python3 <<'PY'
-          import os, re, sys, time, base64, subprocess, logging, random, threading, unicodedata
-          from concurrent.futures import ThreadPoolExecutor, as_completed
-          from urllib.parse import urlparse
+          cat > tts_run.py <<'EOF'
+          import multiprocessing as mp
+          import os
+          import queue
+          import re
+          import sys
+          import time
+          import unicodedata
+
           import numpy as np
-          import requests
           import webvtt
-          logging.basicConfig(level=logging.INFO, format="%(message)s")
-          API_URL = "https://tts.revidapi.com/api/v1/tts"
-          API_KEYS = []
-          for k in os.environ.get("REVID_API_KEYS", "").splitlines():
-              k = k.strip()
-              if k and k not in API_KEYS:
-                  API_KEYS.append(k)
-          VOICE_ID = int(os.environ.get("REVID_VOICE_ID", "3001"))
-          LANGUAGE = os.environ.get("REVID_LANGUAGE", "vi-VN")
-          RATE = os.environ.get("REVID_RATE", "0%")
-          TTS_SPEEDUP = float(os.environ.get("TTS_SPEEDUP", "1.0"))
-          WORKERS = max(1, int(os.environ.get("TTS_WORKERS", "2")))
-          MAX_RETRIES = max(1, int(os.environ.get("TTS_MAX_RETRIES", "3")))
-          TIMEOUT = float(os.environ.get("TTS_TIMEOUT", "100"))
-          HEARTBEAT = float(os.environ.get("TTS_HEARTBEAT", "20"))
+
+          import tts_common as tc
+
+          VTT_PATH = "work/vietnamese.vtt"
+          PROCS = max(1, int(os.environ.get("TTS_PROCS", "4")))
+          THREADS = max(1, int(os.environ.get("TORCH_THREADS", "1")))
+          MIN_AVAIL_MB = int(os.environ.get("TTS_MIN_AVAIL_MB", "3000"))
+          MAX_RSS_MB = int(os.environ.get("TTS_MAX_RSS_MB", "6000"))
+          GROW_MB = 400
+          NUM_STEP = max(4, int(os.environ.get("TTS_NUM_STEP", "16")))
+          SPEED = float(os.environ.get("TTS_SPEED", "1.0"))
+          GUIDANCE = float(os.environ.get("TTS_GUIDANCE", "1.0"))
+          CROSSFADE_MS = int(os.environ.get("TTS_CROSSFADE_MS", "80"))
+          SILENCE_MS = int(os.environ.get("TTS_SILENCE_MS", "180"))
+          SEED = int(os.environ.get("TTS_SEED", "1234"))
           ERROR_RATIO = float(os.environ.get("TTS_ERROR_RATIO", "0.1"))
+          LOWER = os.environ.get("TTS_LOWER", "0") == "1"
           T0 = time.time()
-          LOCK = threading.Lock()
-          INFLIGHT = {}
-          KEY_STATS = {}
+          _TTS = None
+          BASE_RSS = None
+
+
           def log(msg):
-              with LOCK:
-                  print(f"[{time.time() - T0:7.1f}s] {msg}", flush=True)
-          def stat(ki, ok, sec):
-              with LOCK:
-                  s = KEY_STATS.setdefault(ki, {"n": 0, "ok": 0, "err": 0, "sec": 0.0})
-                  s["n"] += 1
-                  s["ok" if ok else "err"] += 1
-                  s["sec"] += sec
-          def heartbeat(stop):
-              while not stop.wait(HEARTBEAT):
-                  with LOCK:
-                      items = sorted(INFLIGHT.items())
-                  now = time.time()
-                  if items:
-                      desc = " | ".join(f"c{i}: key#{ki + 1} lan{att} cho {now - t:.0f}s"
-                                        for i, (ki, att, t) in items)
-                      log(f"[HEARTBEAT] dang cho: {desc}")
-                  else:
-                      log("[HEARTBEAT] khong co request nao dang cho")
-          def pick_key(avoid=None):
-              idxs = list(range(len(API_KEYS)))
-              if avoid is not None and len(idxs) > 1:
-                  idxs = [i for i in idxs if i != avoid]
-              i = random.choice(idxs)
-              return i, API_KEYS[i]
-          def make_headers(key):
-              return {
-                  "Content-Type": "application/json",
-                  "Accept": "application/json",
-                  "x-api-key": key,
-                  "x-revidapi-client": "tts-studio",
-              }
+              print(f"[{time.time() - T0:7.1f}s] {msg}", flush=True)
+
+
+          def mem_avail_mb():
+              try:
+                  with open("/proc/meminfo") as f:
+                      for line in f:
+                          if line.startswith("MemAvailable:"):
+                              return int(line.split()[1]) // 1024
+              except Exception:
+                  pass
+              return 10 ** 9
+
+
+          def mem_total_mb():
+              try:
+                  with open("/proc/meminfo") as f:
+                      for line in f:
+                          if line.startswith("MemTotal:"):
+                              return int(line.split()[1]) // 1024
+              except Exception:
+                  pass
+              return 0
+
+
+          def rss_mb():
+              try:
+                  with open("/proc/self/status") as f:
+                      for line in f:
+                          if line.startswith("VmRSS:"):
+                              return int(line.split()[1]) // 1024
+              except Exception:
+                  pass
+              return 0
+
+
+          def should_recycle():
+              """Trả về lý do cần khởi động lại worker (để giải phóng RAM), hoặc None."""
+              r, a = rss_mb(), mem_avail_mb()
+              if r > MAX_RSS_MB:
+                  return f"rss={r}MB > {MAX_RSS_MB}MB"
+              if a < MIN_AVAIL_MB and BASE_RSS is not None and r > BASE_RSS + GROW_MB:
+                  return f"ram_trong={a}MB < {MIN_AVAIL_MB}MB (rss={r}MB, luc moi nap={BASE_RSS}MB)"
+              return None
+
+
+          def get_tts():
+              """Nạp model lười (mỗi tiến trình 1 lần)."""
+              global _TTS, BASE_RSS
+              if _TTS is None:
+                  t = time.time()
+                  from zipvoice.vizipvoice import ViZipVoiceTTS
+                  _TTS = ViZipVoiceTTS(device="cpu", num_threads=THREADS)
+                  BASE_RSS = rss_mb()
+                  print(f"[pid {os.getpid()}] nạp model {time.time() - t:.1f}s | rss={BASE_RSS}MB", flush=True)
+              return _TTS
+
+
           def normalize_for_tts(text):
               text = unicodedata.normalize("NFKC", text)
               text = re.sub(r"\{[^}]*\}", " ", text)
@@ -241,9 +381,10 @@ jobs:
               text = re.sub(r"[\u3000-\u303f\u3400-\u4dbf\u4e00-\u9fff]", " ", text)
               text = re.sub(r"[‘’´`]", "'", text)
               text = re.sub(r"[–—―]", "-", text)
-              text = text.lower()
+              if LOWER:
+                  text = text.lower()
               text = re.sub(r"\b([a-zà-ỹđ])-\1", r"\1", text)
-              text = re.sub(r"[^\w\s,.!?;:'%-]|_", " ", text)
+              text = re.sub(r"[^\w\s,.!?;:'%/-]|_", " ", text)
               text = re.sub(r"\.{2,}", ".", text)
               text = re.sub(r"([,;:!?])\1+", r"\1", text)
               text = re.sub(r"\s+([,.;:!?])", r"\1", text)
@@ -255,14 +396,12 @@ jobs:
               if not text.endswith((".", "!", "?")):
                   text += "."
               return text
+
+
           def n_words(text):
               return len(re.findall(r"\w+", text, re.UNICODE))
-          def decode_mp3(mp3_bytes, sr=24000):
-              p = subprocess.run(
-                  ["ffmpeg", "-hide_banner", "-loglevel", "error", "-i", "pipe:0",
-                   "-f", "f32le", "-ar", str(sr), "-ac", "1", "pipe:1"],
-                  input=mp3_bytes, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-              return np.frombuffer(p.stdout, dtype="<f4").copy(), sr
+
+
           def plausible(a, sr, text):
               if a.size == 0 or not np.isfinite(a).all():
                   return False
@@ -271,104 +410,73 @@ jobs:
               dur = len(a) / float(sr)
               w = max(1, n_words(text))
               return max(0.15, 0.08 * w) <= dur <= 0.9 * w + 2.5
-          def fetch_mp3(i, text):
-              payload = {
-                  "text": text,
-                  "voice_id": VOICE_ID,
-                  "language": LANGUAGE,
-                  "rate": RATE,
-                  "return_base64": True,
-              }
-              last = "unknown"
-              bad_key = None
-              for attempt in range(1, MAX_RETRIES + 1):
-                  ki, key = pick_key(avoid=bad_key)
-                  t_req = time.time()
-                  with LOCK:
-                      INFLIGHT[i] = (ki, attempt, t_req)
-                  try:
-                      r = requests.post(API_URL, json=payload, headers=make_headers(key), timeout=TIMEOUT)
-                      el = time.time() - t_req
-                      if r.status_code in (429, 500, 502, 503, 504):
-                          stat(ki, False, el)
-                          last = f"HTTP {r.status_code} (key #{ki + 1})"
-                          bad_key = ki
-                          log(f"c{i} LOI TAM THOI {last} | body: {r.text[:200]!r} | cho {3 * attempt}s roi thu lai")
-                          time.sleep(3 * attempt)
-                          continue
-                      data = r.json()
-                      if r.status_code != 200 or not data.get("success"):
-                          stat(ki, False, el)
-                          raise RuntimeError(f"API loi HTTP {r.status_code} (key #{ki + 1}): "
-                                             f"{data.get('error')} | {str(data)[:200]}")
-                      audio = None
-                      b64 = data.get("audio_base64")
-                      if b64:
-                          if b64.startswith("data:"):
-                              b64 = b64.split(",", 1)[1]
-                          audio = base64.b64decode(b64)
-                      if not audio and data.get("audio_url"):
-                          u = urlparse(data["audio_url"])
-                          if u.scheme != "https" or (u.hostname or "").lower() != "tts.revidapi.com":
-                              raise RuntimeError("audio_url khong hop le")
-                          t_dl = time.time()
-                          rr = requests.get(data["audio_url"], timeout=90, allow_redirects=False)
-                          rr.raise_for_status()
-                          audio = rr.content
-                      if not audio:
-                          stat(ki, False, el)
-                          raise RuntimeError("API khong tra ve du lieu MP3")
-                      stat(ki, True, el)
-                      return audio
-                  except (requests.RequestException, ValueError) as e:
-                      el = time.time() - t_req
-                      stat(ki, False, el)
-                      last = f"{e!r} (key #{ki + 1})"
-                      bad_key = ki
-                      log(f"c{i} LOI MANG/JSON key#{ki + 1} lan {attempt} sau {el:.1f}s: {e!r} | "
-                          f"cho {3 * attempt}s roi thu lai")
-                      time.sleep(3 * attempt)
-                  finally:
-                      with LOCK:
-                          INFLIGHT.pop(i, None)
-              raise RuntimeError(f"het {MAX_RETRIES} lan thu: {last}")
-          def save_mp3(mp3_bytes, out):
-              if abs(TTS_SPEEDUP - 1.0) > 0.01:
-                  subprocess.run(
-                      ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-i", "pipe:0",
-                       "-af", f"atempo={TTS_SPEEDUP:.3f}", "-codec:a", "libmp3lame", "-b:a", "192k", out],
-                      input=mp3_bytes, check=True)
-              else:
-                  with open(out, "wb") as f:
-                      f.write(mp3_bytes)
-              if not os.path.exists(out) or os.path.getsize(out) == 0:
-                  raise RuntimeError("Empty mp3")
-          def process(i, text):
+
+
+          def process(job):
+              i, text = job
               out = f"chunks/c_{i}.mp3"
+              wav = f"tmpwav/c_{i}.wav"
               t_all = time.time()
               try:
-                  mp3 = fetch_mp3(i, text)
-                  a, sr = decode_mp3(mp3)
-                  dur = len(a) / float(sr)
-                  if not plausible(a, sr, text):
+                  # ViZipVoice tự chuẩn hóa tiếng Việt (số, viết tắt...), tách câu, sinh từng câu rồi ghép có crossfade
+                  get_tts().synthesize(
+                      prompt_wav=tc.REF_WAV,
+                      prompt_text=tc.REF_TEXT,
+                      text=text,
+                      output_path=wav,
+                      num_step=NUM_STEP,
+                      guidance_scale=GUIDANCE,
+                      speed=SPEED,
+                      seed=SEED + i,
+                      crossfade_ms=CROSSFADE_MS,
+                      silence_ms=SILENCE_MS,
+                  )
+                  a, sr = tc.read_wav_mono(wav)
+                  a = tc.to_sr(a, sr)
+                  dur = len(a) / float(tc.SR)
+                  if not plausible(a, tc.SR, text):
                       return i, text, False, f"bat thuong (dur={dur:.2f}s, {n_words(text)} tu)", time.time() - t_all, dur
-                  save_mp3(mp3, out)
+                  tc.encode_mp3(a, out)
+                  if os.path.getsize(out) == 0:
+                      raise RuntimeError("Empty mp3")
                   return i, text, True, "", time.time() - t_all, dur
               except Exception as e:
                   if os.path.exists(out):
                       os.remove(out)
-                  return i, text, False, str(e), time.time() - t_all, 0.0
+                  return i, text, False, repr(e), time.time() - t_all, 0.0
+              finally:
+                  if os.path.exists(wav):
+                      os.remove(wav)
+
+
+          def worker_main(wid, job_q, res_q):
+              """Vòng lặp của 1 worker: lấy job, xử lý, kiểm tra RAM; RAM thấp thì tự thoát để main tạo worker mới."""
+              while True:
+                  job = job_q.get()
+                  res_q.put(("start", wid, job))
+                  res = process(job)
+                  reason = should_recycle()
+                  res_q.put(("done", wid, res, reason))
+                  if reason:
+                      return
+
+
           def main():
-              if not API_KEYS:
-                  print("Missing GitHub secret REVID_API_KEYS"); sys.exit(1)
-              vtt_path = "work/vietnamese.vtt"
-              if not os.path.exists(vtt_path):
-                  print(f"Missing {vtt_path}"); sys.exit(1)
-              vtt = webvtt.read(vtt_path)
+              if not os.path.exists(VTT_PATH):
+                  print(f"Missing {VTT_PATH}")
+                  sys.exit(1)
+              if not os.path.exists(tc.REF_WAV) or not tc.REF_TEXT:
+                  print(f"Missing {tc.REF_WAV} hoặc REF_TEXT")
+                  sys.exit(1)
+              vtt = webvtt.read(VTT_PATH)
               os.makedirs("chunks", exist_ok=True)
+              os.makedirs("tmpwav", exist_ok=True)
               total = len(vtt)
-              log(f"[Revid] keys={len(API_KEYS)} | voice_id={VOICE_ID} lang={LANGUAGE} rate={RATE} | "
-                  f"speedup={TTS_SPEEDUP} | workers={WORKERS} | timeout={TIMEOUT:.0f}s | cues={total}")
+              log(f"[ViZipVoice] procs={PROCS} x threads={THREADS} | num_step={NUM_STEP} | speed={SPEED} | "
+                  f"reset khi RAM trong < {MIN_AVAIL_MB}MB (hoac rss > {MAX_RSS_MB}MB) | cues={total}")
+
+              log(f"[RAM] luc bat dau: trong={mem_avail_mb()}MB / tong={mem_total_mb()}MB")
+
               jobs = []
               for i, c in enumerate(vtt):
                   text = normalize_for_tts(c.text)
@@ -376,34 +484,115 @@ jobs:
                       continue
                   jobs.append((i, text))
               ERROR_THRESHOLD = max(1, int(len(jobs) * ERROR_RATIO))
-              log(f"[Revid] jobs={len(jobs)} | Dung neu loi >= {ERROR_THRESHOLD}/{len(jobs)} doan")
-              failed = []
-              made = 0
-              done = 0
-              stop = threading.Event()
-              threading.Thread(target=heartbeat, args=(stop,), daemon=True).start()
-              with ThreadPoolExecutor(max_workers=WORKERS) as ex:
-                  futs = [ex.submit(process, i, t) for i, t in jobs]
-                  for fut in as_completed(futs):
-                      i, text, ok, msg, took, dur = fut.result()
-                      done += 1
+              log(f"[ViZipVoice] jobs={len(jobs)} | Dung neu loi >= {ERROR_THRESHOLD}/{len(jobs)} doan")
+
+              ctx = mp.get_context("spawn")
+              job_q, res_q = ctx.Queue(), ctx.Queue()
+              for j in jobs:
+                  job_q.put(j)
+
+              procs, inflight = {}, {}
+              state = {"next": 0}
+
+              def spawn():
+                  wid = state["next"]
+                  state["next"] += 1
+                  p = ctx.Process(target=worker_main, args=(wid, job_q, res_q), daemon=True)
+                  p.start()
+                  procs[wid] = p
+
+              for _ in range(PROCS):
+                  spawn()
+
+              failed, finished = [], set()
+              made, resets, audio_sec, n = 0, 0, 0.0, 0
+              requeued = set()
+              last_check = time.time()
+              lost_streak = {"n": 0}
+
+              def check_dead(lost_check=False):
+                  """Worker bị giết đột ngột (vd. hết RAM, exit != 0): đưa job đang làm dở vào hàng đợi lại 1 lần."""
+                  nonlocal n
+                  touched = False
+                  for wid, p in list(procs.items()):
+                      if p.is_alive() or p.exitcode in (0, None):
+                          continue
+                      job = inflight.pop(wid, None)
+                      del procs[wid]
+                      log(f"[CANH BAO] worker {wid} chet bat thuong (exit={p.exitcode}) | job dang lam: {job[0] if job else None}")
+                      if job is not None and job[0] not in finished:
+                          if job[0] in requeued:
+                              finished.add(job[0])
+                              failed.append(job)
+                              n += 1
+                              log(f"c{job[0]} THAT BAI -> worker chet 2 lan | [{n}/{len(jobs)}]")
+                          else:
+                              requeued.add(job[0])
+                              job_q.put(job)
+                          touched = True
+                      spawn()
+                  cond = lost_check and not touched and not inflight and n < len(jobs) and job_q.empty()
+                  lost_streak["n"] = lost_streak["n"] + 1 if cond else 0
+                  if lost_streak["n"] >= 2:
+                      lost_streak["n"] = 0
+                      for j in jobs:
+                          if j[0] in finished:
+                              continue
+                          if j[0] in requeued:
+                              finished.add(j[0])
+                              failed.append(j)
+                              n += 1
+                              log(f"c{j[0]} THAT BAI -> mat job 2 lan | [{n}/{len(jobs)}]")
+                          else:
+                              requeued.add(j[0])
+                              job_q.put(j)
+                              log(f"[CANH BAO] job c{j[0]} bi mat, dua vao hang doi lai")
+
+              while n < len(jobs):
+                  try:
+                      msg = res_q.get(timeout=15)
+                  except queue.Empty:
+                      check_dead(lost_check=True)
+                      last_check = time.time()
+                      continue
+                  if time.time() - last_check > 15:
+                      check_dead()
+                      last_check = time.time()
+                  if msg[0] == "start":
+                      inflight[msg[1]] = msg[2]
+                      continue
+                  _, wid, res, reason = msg
+                  inflight.pop(wid, None)
+                  i, text, ok, err, took, dur = res
+                  if i not in finished:
+                      finished.add(i)
+                      n += 1
                       if ok:
                           made += 1
+                          audio_sec += dur
                       else:
                           failed.append((i, text))
-                          log(f"c{i} THAT BAI -> bo qua | tong {took:.1f}s | {msg} | [{done}/{len(jobs)}]")
-                      if done % 5 == 0 or done == len(jobs):
+                          log(f"c{i} THAT BAI -> bo qua | tong {took:.1f}s | {err} | [{n}/{len(jobs)}]")
+                      if n % 10 == 0 or n == len(jobs):
                           el = time.time() - T0
-                          rate = done / el * 60 if el > 0 else 0
-                          eta = (len(jobs) - done) / (done / el) / 60 if done else 0
-                          log(f"[TIEN DO] {done}/{len(jobs)} | ok={made} | loi={len(failed)} | "
-                              f"{rate:.1f} cau/phut | con lai ~{eta:.0f} phut")
-              stop.set()
-              log("[THONG KE THEO KEY]")
-              for ki in sorted(KEY_STATS):
-                  s = KEY_STATS[ki]
-                  avg = s["sec"] / s["n"] if s["n"] else 0
-                  log(f"  key#{ki + 1}: {s['n']} request | ok={s['ok']} loi={s['err']} | trung binh {avg:.1f}s/request")
+                          eta = (len(jobs) - n) / (n / el) / 60 if n else 0
+                          log(f"[TIEN DO] {n}/{len(jobs)} | ok={made} | loi={len(failed)} | "
+                              f"audio={audio_sec / 60:.1f} phut | RTF={el / max(audio_sec, 1):.2f} | "
+                              f"reset={resets} | con lai ~{eta:.0f} phut")
+                  if reason:
+                      resets += 1
+                      log(f"[RESET] worker {wid} khoi dong lai vi {reason} | ram_trong={mem_avail_mb()}MB")
+                      p = procs.pop(wid, None)
+                      if p is not None:
+                          p.join(timeout=20)
+                      if n < len(jobs):
+                          spawn()
+
+              for p in procs.values():
+                  p.terminate()
+              for p in procs.values():
+                  p.join(timeout=10)
+
               failed.sort()
               failed_count = len(failed)
               print(f"Tổng số đoạn lỗi: {failed_count}")
@@ -412,31 +601,37 @@ jobs:
               if failed_count > ERROR_THRESHOLD:
                   print(f"Phát hiện {failed_count} đoạn lỗi (vượt ngưỡng {ERROR_THRESHOLD}). Dừng Workflow!")
                   sys.exit(1)
-              with open("count.txt", "w") as f: f.write(str(total))
-              print(f"[DONE] Generated {total} TTS chunks (Revid ok={made}, loi={failed_count})")
-          main()
-          PY
+              with open("count.txt", "w") as f:
+                  f.write(str(total))
+              print(f"[DONE] Generated {total} TTS chunks (ViZipVoice ok={made}, loi={failed_count}, reset={resets})")
+
+
+          if __name__ == "__main__":
+              main()
+          EOF
+
+          nice -n 5 python3 tts_run.py
 
       # ============================================================
-      # ĐÓNG GÓI CÁC CHUNK TTS + UPLOAD PIXELDRAIN -> lấy AUDIO ID
+      # ĐÓNG GÓI {slug}-AUDIO.zip (toàn bộ chunks/c_*.mp3, tên = chỉ số cue trong vtt)
       # ============================================================
-      - name: Pack TTS chunks and upload to Pixeldrain
+      - name: Pack AUDIO zip (all TTS mp3) and upload to Pixeldrain
         id: pixel
         env:
           PD_KEY: ${{ secrets.PIXELDRAIN_API_KEY }}
         run: |
           set -euo pipefail
           [ -n "$PD_KEY" ] || { echo '::error::Missing GitHub secret PIXELDRAIN_API_KEY'; exit 1; }
-          ls chunks/c_*.mp3 >/dev/null 2>&1 || { echo '::error::Không tạo được chunk TTS nào'; exit 1; }
+          N=$(ls chunks/c_*.mp3 2>/dev/null | wc -l)
+          [ "$N" -gt 0 ] || { echo '::error::Không có file mp3 nào để đóng gói'; exit 1; }
           rm -rf pack && mkdir -p pack
           cp chunks/c_*.mp3 pack/
-          cp count.txt pack/count.txt
           ZIP="${SLUG}-AUDIO.zip"
           rm -f "$ZIP"
           (cd pack && zip -0 -q -r "../$ZIP" .)
           unzip -tq "$ZIP"
           SIZE=$(stat -c %s "$ZIP")
-          echo "ZIP: $ZIP = $((SIZE / 1024)) KB"
+          echo "ZIP: $ZIP = $N mp3, $((SIZE / 1048576)) MB"
           ID=""
           MAX=6
           for attempt in $(seq 1 "$MAX"); do
@@ -464,19 +659,19 @@ jobs:
           echo "Pixeldrain ID=$ID | size=$remote_size (local=$SIZE)"
           [ "$remote_size" = "$SIZE" ] || { echo '::error::Size trên Pixeldrain không khớp file local'; exit 1; }
           echo "id=$ID" >> "$GITHUB_OUTPUT"
-          echo "Link: https://pixeldrain.com/u/${ID}"
-          echo "Link cho workflow [3/4]: ${RAW_ID}-AUDIO-${SUB_ID}-${ID}"
+          echo "AUDIO Link: https://pixeldrain.com/u/${ID}"
 
-      - name: Notify VPS (type=audio)
+      - name: Notify VPS (type=tts, pixel = AUDIO zip ID)
         env:
-          PIXEL_ID: ${{ steps.pixel.outputs.id }}
+          AUDIO_ID: ${{ steps.pixel.outputs.id }}
         run: |
           set -euo pipefail
-          [ -n "$PIXEL_ID" ] || { echo '::error::Không có Pixeldrain ID'; exit 1; }
+          [ -n "$AUDIO_ID" ] || { echo '::error::Không có Pixeldrain AUDIO ID'; exit 1; }
           curl -fsS --retry 5 --retry-delay 5 --retry-all-errors \
             -G "https://cp.ssplay.net/bili.php" \
-            --data-urlencode "type=audio" \
+            --data-urlencode "type=tts" \
             --data-urlencode "slug=${SLUG}" \
-            --data-urlencode "pixel=${PIXEL_ID}"
+            --data-urlencode "pixel=${AUDIO_ID}"
           echo
-          echo "Đã báo type=audio cho VPS (slug=${SLUG}, pixel=${PIXEL_ID})."
+          echo "Đã báo type=tts cho VPS (slug=${SLUG}, pixel=${AUDIO_ID})."
+          echo "Link cho workflow [3/4]: ${RAW_ID}-AUDIO-${SUB_ID}-${AUDIO_ID}"
