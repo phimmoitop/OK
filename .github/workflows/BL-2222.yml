@@ -1,8 +1,4 @@
-name: "NEW [02/04] SUB → TTS (V-TTS clone giọng)"
-
-# LƯU Ý GIẤY PHÉP: V-TTS dùng CC BY-NC 4.0 (chỉ phi thương mại, dùng thương mại
-# cần xin phép tác giả bằng văn bản). Chỉ clone giọng của chính bạn hoặc giọng
-# bạn có quyền sử dụng.
+name: "NEW [02/04] SUB → TTS Clone"
 
 on:
   workflow_dispatch:
