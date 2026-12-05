@@ -1,0 +1,82 @@
+name: "TEST ViZipVoice clone"
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref_text:
+        description: "Transcript chính xác của tts.mp3"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      REF_URL: "https://raw.githubusercontent.com/phimmoitop/OK/main/tts.mp3"
+      PYTHONUNBUFFERED: "1"
+    steps:
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/pip
+            ~/.cache/huggingface
+          key: vizipvoice-test-v1
+
+      - name: Install
+        run: |
+          set -eux
+          python -m pip install --disable-pip-version-check \
+            torch==2.5.1 torchaudio==2.5.1 --index-url https://download.pytorch.org/whl/cpu
+          git clone -q https://github.com/iamdinhthuan/ViZipvoice.git
+          cd ViZipvoice
+          # torch/torchaudio đã cài bản CPU ở trên, bỏ khỏi requirements để không bị ghi đè
+          grep -v -i -E '^(torch|torchaudio)([=<>~ ]|$)' requirements.txt > /tmp/req.txt
+          python -m pip install --disable-pip-version-check -r /tmp/req.txt
+
+      - name: Prepare reference
+        run: |
+          set -eux
+          mkdir -p out
+          curl -fL --retry 5 "$REF_URL" -o ref_raw.mp3
+          # wav mono 24 kHz, giữ nguyên độ dài, không cắt/chuẩn hóa
+          ffmpeg -y -loglevel error -i ref_raw.mp3 -ac 1 -ar 24000 prompt.wav
+
+      - name: Synthesize test sentences
+        env:
+          REF_TEXT: ${{ inputs.ref_text }}
+        run: |
+          set -eu
+          cd ViZipvoice
+          export PYTHONPATH="$PWD:${PYTHONPATH:-}"
+          i=0
+          while IFS= read -r line; do
+            i=$((i+1))
+            echo "=== câu $i ==="
+            /usr/bin/time -v python3 -m zipvoice.bin.infer_vizipvoice \
+              --prompt-wav ../prompt.wav \
+              --prompt-text "$REF_TEXT" \
+              --text "$line" \
+              --res-wav-path "../out/vizipvoice_$i.wav" 2>&1 | grep -E "Elapsed|Maximum resident|Error|error" || true
+          done <<'EOF'
+          Xin chào các bạn, đây là giọng nói được nhân bản từ file mẫu. Hôm nay trời đẹp quá.
+          Anh ấy bước vào căn phòng tối, lặng lẽ nhìn quanh rồi khẽ thở dài, như thể đã chờ đợi khoảnh khắc này từ rất lâu.
+          Cô ta cười lạnh, nói rằng mọi chuyện chưa kết thúc đâu, rồi quay người bỏ đi.
+          EOF
+
+      - name: Upload samples
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: vizipvoice-samples
+          path: |
+            out/*.wav
+            ref_raw.mp3
+          retention-days: 7
