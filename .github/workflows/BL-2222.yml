@@ -238,6 +238,7 @@ jobs:
           print(f"[REF] dùng {dur:.1f}s -> {tc.REF_WAV}")
           PY
 
+
       # Tải trọng số model (dùng cache nếu có) + chạy thử clone 1 câu: lỗi thì dừng ngay
       - name: Download model weights + smoke test clone
         run: |
@@ -289,123 +290,6 @@ jobs:
                   shutil.copy(got, os.path.join("pretrained/zeroshot", os.path.basename(f)))
               shutil.rmtree("_hf", ignore_errors=True)
           if not os.path.exists("pretrained/hasp/pytorch_model.bin"):
-                  raise FileNotFoundError("Thiếu pretrained/hasp/pytorch_model.bin (speaker encoder)")
-              from v_tts import ZeroShotTTS
-              tts = ZeroShotTTS(checkpoint_path=ckpts[-1],
-                                config_path="pretrained/zeroshot/config.json",
-                                device="cpu")
-              emb = tts.extract_embeddings(ref_path)
-              # synthesize() gọi self.extract_embeddings() mỗi câu -> thay bằng bản đã cache
-              tts.extract_embeddings = lambda _path, _e=emb: _e
-              return tts
-
-
-          def to_sr(audio, sr):
-              """Đưa audio về SR nếu model xuất tần số khác."""
-              audio = np.asarray(audio, dtype=np.float32).reshape(-1)
-              if int(sr) == SR:
-                  return audio
-              from math import gcd
-              from scipy.signal import resample_poly
-              g = gcd(SR, int(sr))
-              return resample_poly(audio, SR // g, int(sr) // g).astype(np.float32)
-          EOF
-          python3 -c "import av, webvtt, numpy, torch, librosa, tts_common; print('torch', torch.__version__, '| ALL IMPORTS OK')"
-
-      # Validate input + smoke test Pixeldrain key: lỗi thì dừng ngay
-      - name: Validate inputs + Pixeldrain smoke test
-        env:
-          LINK: ${{ inputs.link }}
-          PD_KEY: ${{ secrets.PIXELDRAIN_API_KEY }}
-        run: |
-          set -euo pipefail
-          for c in curl jq zip unzip; do
-            command -v "$c" >/dev/null || { echo "::error::Runner thiếu '$c' (thêm: sudo apt-get install -y $c)"; exit 1; }
-          done
-          [[ "$SLUG" =~ ^[A-Za-z0-9_-]{1,100}$ ]] || { echo '::error::slug chỉ được chứa A-Z a-z 0-9 _ -'; exit 1; }
-          LINK="$(echo -n "$LINK" | tr -d '[:space:]')"
-          [[ "$LINK" =~ ^([A-Za-z0-9_-]+)-SUB-([A-Za-z0-9_-]+)$ ]] || { echo '::error::link phải có dạng RAWID-SUB-SUBID'; exit 1; }
-          RAW_ID="${BASH_REMATCH[1]}"
-          SUB_ID="${BASH_REMATCH[2]}"
-          echo "RAW_ID=$RAW_ID" >> "$GITHUB_ENV"
-          echo "SUB_ID=$SUB_ID" >> "$GITHUB_ENV"
-          echo "RAW=$RAW_ID | SUB zip=$SUB_ID"
-          [ -n "$PD_KEY" ] || { echo '::error::Missing GitHub secret PIXELDRAIN_API_KEY'; exit 1; }
-          code=$(curl -s -o /tmp/pd_user.json -w "%{http_code}" --retry 3 --retry-all-errors \
-            -u ":$PD_KEY" "https://pixeldrain.com/api/user" || true)
-          echo "HTTP $code"
-          [ "$code" = "200" ] || { echo "::error::Pixeldrain API key sai / không truy cập được: $(head -c 300 /tmp/pd_user.json 2>/dev/null)"; exit 1; }
-          can_upload=$(jq -r '.can_upload // true' /tmp/pd_user.json)
-          echo "Pixeldrain user: $(jq -r '.username' /tmp/pd_user.json) | can_upload=$can_upload"
-          [ "$can_upload" != "false" ] || { echo '::error::Tài khoản Pixeldrain chưa được phép upload (cần xác minh email)'; exit 1; }
-          mkdir -p work chunks dl
-
-      # ============================================================
-      # TẢI GIỌNG MẪU (tts.mp3) -> work/ref.wav (mono 24 kHz, cắt lặng, tối đa REF_MAX_SEC)
-      # ============================================================
-      - name: Download reference voice (tts.mp3)
-        run: |
-          set -euo pipefail
-          curl -fL --retry 5 --retry-delay 3 --retry-all-errors "$REF_URL" -o work/ref_raw.mp3 \
-            || { echo "::error::Không tải được giọng mẫu từ $REF_URL (repo phải public, đúng nhánh/tên file)"; exit 1; }
-          [ -s work/ref_raw.mp3 ] || { echo '::error::File giọng mẫu rỗng'; exit 1; }
-          ls -l work/ref_raw.mp3
-          python3 <<'PY'
-          import os, sys
-          import numpy as np
-          import soundfile as sf
-          import tts_common as tc
-
-          a = tc.decode_audio("work/ref_raw.mp3")
-          if a.size == 0:
-              print("::error::Không giải mã được tts.mp3 (có đúng là file audio không?)"); sys.exit(1)
-          print(f"[REF] gốc: {len(a) / tc.SR:.1f}s")
-
-          # Cắt lặng đầu/cuối theo năng lượng từng khung 20ms
-          win = int(tc.SR * 0.02)
-          n = len(a) // win
-          if n > 0:
-              rms = np.sqrt((a[:n * win].reshape(n, win) ** 2).mean(axis=1))
-              idx = np.where(rms > 0.1 * rms.max())[0]
-              if idx.size:
-                  a = a[idx[0] * win:(idx[-1] + 1) * win]
-
-          max_sec = float(os.environ.get("REF_MAX_SEC", "10"))
-          if len(a) / tc.SR > max_sec:
-              a = a[:int(max_sec * tc.SR)]
-          dur = len(a) / tc.SR
-          peak = float(np.abs(a).max())
-          if dur < 1.0 or peak < 0.005:
-              print("::error::Giọng mẫu quá ngắn hoặc gần như im lặng"); sys.exit(1)
-          if dur < 3.0:
-              print(f"::warning::Giọng mẫu chỉ {dur:.1f}s (nên 3-10s), chất lượng clone có thể kém")
-          a = (a / peak * 0.95).astype(np.float32)
-          sf.write(tc.REF_WAV, a, tc.SR, subtype="PCM_16")
-          print(f"[REF] dùng {dur:.1f}s -> {tc.REF_WAV}")
-          PY
-
-      # Tải trọng số model (dùng cache nếu có) + chạy thử clone 1 câu: lỗi thì dừng ngay
-      - name: Download model weights + smoke test clone
-        run: |
-          python3 <<'PY'
-          import os, sys, time
-          import numpy as np
-          from huggingface_hub import HfApi, hf_hub_download
-
-          # Tự tải đúng vị trí (hàm auto-download của V-TTS đặt file sai thư mục)
-          repo = "v-tts/v-zeroshot-voice-cloning"
-          if not (os.path.exists("pretrained/zeroshot/config.json")
-                  and any(f.startswith("G_") for f in os.listdir("pretrained/zeroshot"))):
-              files = HfApi().list_repo_files(repo, repo_type="space")
-              cks = sorted(f for f in files
-                           if f.startswith("pretrained/zeroshot/")
-                           and os.path.basename(f).startswith("G_") and f.endswith(".pth"))
-              if not cks or "pretrained/zeroshot/config.json" not in files:
-                  print("::error::Không thấy checkpoint/config trong HF space", repo); sys.exit(1)
-              for f in (cks[-1], "pretrained/zeroshot/config.json"):
-                  print("[HF] tải", f, flush=True)
-                  hf_hub_download(repo_id=repo, filename=f, repo_type="space", local_dir=".")
-          if not os.path.exists("pretrained/hasp/pytorch_model.bin"):
               print("[HF] tải speaker encoder", flush=True)
               os.makedirs("pretrained/hasp", exist_ok=True)
               hf_hub_download(repo_id="Edresson/Speaker_Encoder_H_ASP",
@@ -432,7 +316,6 @@ jobs:
           if len(b) / tc.SR < 0.5:
               print("::error::Ghi MP3 lỗi"); sys.exit(1)
           PY
-
       # Để bạn nghe thử giọng clone ngay sau khi chạy (tải ở mục Artifacts của lần chạy)
       - name: Upload clone sample (để nghe thử)
         if: always()
