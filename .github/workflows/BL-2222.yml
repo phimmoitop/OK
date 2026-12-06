@@ -28,7 +28,7 @@ jobs:
       SLUG: ${{ inputs.slug }}
       PYTHONPATH: ${{ github.workspace }}/vtts
       # ---- Giọng mẫu để clone ----
-      REF_URL: "https://raw.githubusercontent.com/phimmoitop/OK/main/tts.mp3"
+      REF_URL: "https://raw.githubusercontent.com/phimmoitop/OK/main/ttts.mp3"
       REF_PREPROCESS: "0"          # 0 = dùng nguyên file mẫu gốc như Space (khuyến nghị); 1 = cắt lặng/cắt ngắn/chuẩn hóa
       REF_MAX_SEC: "10"            # chỉ dùng khi REF_PREPROCESS=1 (và cho bản so sánh A/B)
       # ---- Hiệu năng (runner miễn phí ~4 nhân: PROCS x THREADS nên <= 4) ----
@@ -37,11 +37,11 @@ jobs:
       TTS_MIN_AVAIL_MB: "3000"     # RAM trống < ngưỡng này thì worker đã phình sẽ khởi động lại (trả RAM)
       TTS_MAX_RSS_MB: "6000"       # 1 worker vượt mức này thì khởi động lại bất kể RAM trống
       # ---- Chất lượng / giọng đọc ----
-      TTS_MAX_CHARS: "150"         # câu dài hơn sẽ được tách nhỏ rồi ghép lại
+      TTS_MAX_CHARS: "200"         # câu dài hơn sẽ được tách nhỏ rồi ghép lại
       TTS_GAP_MS: "120"            # khoảng lặng giữa các đoạn khi tách câu dài
       TTS_NOISE_SCALE: "0.1"     # độ biến thiên giọng (thấp hơn = ổn định hơn)
       TTS_NOISE_SCALE_W: "1"     # độ biến thiên nhịp
-      TTS_LENGTH_SCALE: "1.1"      # <1.0 nói nhanh hơn, >1.0 nói chậm hơn
+      TTS_LENGTH_SCALE: "1"      # <1.0 nói nhanh hơn, >1.0 nói chậm hơn
       TTS_SEED: "1234"
       TTS_ERROR_RATIO: "0.1"
       TTS_LOWER: "0"               # 1 = ép chữ thường như bản cũ
