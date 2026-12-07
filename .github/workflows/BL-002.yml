@@ -230,10 +230,13 @@ jobs:
       - name: Install dependencies (CPU torch + pinned coqui-tts)
         run: |
           set -eux
-          python -m pip install --disable-pip-version-check torch torchaudio --index-url https://download.pytorch.org/whl/cpu
+          # Ghim torch 2.8.0: từ torch 2.9 coqui-tts bắt buộc phải có torchcodec (+ ffmpeg)
+          python -m pip install --disable-pip-version-check "torch==2.8.0" "torchaudio==2.8.0" --index-url https://download.pytorch.org/whl/cpu
           if [ -s export/requirements.txt ]; then
             cat export/requirements.txt
-            python -m pip install --disable-pip-version-check -r export/requirements.txt
+            # bỏ dòng torch/torchaudio trong requirements để pip không nâng lên bản mới
+            grep -viE '^(torch|torchaudio)([=<>!~ ]|$)' export/requirements.txt > /tmp/req.txt || true
+            python -m pip install --disable-pip-version-check -r /tmp/req.txt
           else
             python -m pip install --disable-pip-version-check coqui-tts soundfile
           fi
