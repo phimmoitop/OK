@@ -240,7 +240,7 @@ jobs:
           else
             python -m pip install --disable-pip-version-check coqui-tts soundfile
           fi
-          python -m pip install --disable-pip-version-check webvtt-py av soundfile
+          python -m pip install --disable-pip-version-check webvtt-py av soundfile six
 
           # File helper dùng chung: ghi MP3 bằng PyAV + nạp model XTTS đã train
           cat > tts_common.py <<'EOF'
@@ -302,7 +302,7 @@ jobs:
                                  seed=seed, pause=pause)
               return np.asarray(wav.squeeze().cpu().numpy(), dtype=np.float32)
           EOF
-          python3 -c "import av, webvtt, torch, TTS, transformers, soundfile, tts_common; print('torch', torch.__version__, '| transformers', transformers.__version__, '| ALL IMPORTS OK')"
+          python3 -c "import av, webvtt, torch, TTS, transformers, soundfile, six, tts_common; print('torch', torch.__version__, '| transformers', transformers.__version__, '| ALL IMPORTS OK')"
 
       - name: TTS Generation (XTTS custom voice + Vietnamese VTT)
         run: |
