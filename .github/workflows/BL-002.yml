@@ -178,7 +178,7 @@ jobs:
                 echo "[MODEL] tải THƯ MỤC từ Google Drive"
                 ok=0
                 for attempt in 1 2 3; do
-                  if gdown --folder "$MODEL_DRIVE_URL" -O export --remaining-ok; then ok=1; break; fi
+                  if gdown --folder "$MODEL_DRIVE_URL" -O export; then ok=1; break; fi
                   echo "::warning::gdown lỗi lần $attempt, thử lại sau 30s"; sleep 30
                 done
                 [ "$ok" -eq 1 ] || { echo '::error::Không tải được thư mục từ Drive (kiểm tra chia sẻ "Bất kỳ ai có đường liên kết", hoặc Drive đang hết hạn mức tải → thử lại sau vài giờ / dùng MODEL_HF_REPO)'; exit 1; }
