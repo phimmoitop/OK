@@ -84,8 +84,7 @@ jobs:
         run: |
           set -eu
           export THREADS="$(nproc)"
-          export OMP_NUM_THREADS="$THREADS" MKL_NUM_THREADS="$THREADS"
-          echo "CPU threads: $THREADS"
+          echo "CPU threads tối đa: $THREADS"
           cd ViZipvoice
           export PYTHONPATH="$PWD:${PYTHONPATH:-}"
           python3 - <<'PY'
@@ -100,14 +99,32 @@ jobs:
           text = os.environ["TEXT"]
 
           t0 = time.time()
-          tts = ViZipVoiceTTS(device="cpu", use_fp16=False, num_threads=threads)
+          tts = ViZipVoiceTTS(device="cpu", use_fp16=False, num_threads=1)
           load_s = time.time() - t0
-          print(f"[LOAD] {load_s:.1f}s, torch threads={torch.get_num_threads()}", flush=True)
+          print(f"[LOAD] {load_s:.1f}s", flush=True)
 
           # warm-up: khởi tạo vinorm, kernel... để không tính vào thời gian đo
           tts.synthesize(prompt_wav=prompt_wav, prompt_text=prompt_text,
                          text="Xin chào các bạn.", output_path="../out/warmup.wav",
                          num_step=4, guidance_scale=0.0)
+
+          # đo số thread tối ưu trên câu ngắn (8 bước, không cfg)
+          sweep_text = "Buổi sáng đầu đông ở vùng ven biển miền Trung."
+          sweep = []
+          for n in sorted({1, 2, 3, threads}):
+              if n > threads:
+                  continue
+              torch.set_num_threads(n)
+              t = time.time()
+              m = tts.synthesize(prompt_wav=prompt_wav, prompt_text=prompt_text,
+                                 text=sweep_text, output_path=f"../out/sweep_{n}.wav",
+                                 num_step=8, guidance_scale=0.0)
+              el = time.time() - t
+              sweep.append((n, el, m["wav_seconds"]))
+              print(f"[SWEEP] threads={n}: {el:.1f}s (audio {m['wav_seconds']:.1f}s)", flush=True)
+          threads = min(sweep, key=lambda x: x[1])[0]
+          torch.set_num_threads(threads)
+          print(f"[SWEEP] dùng threads={threads}", flush=True)
 
           # (tên, num_step, guidance_scale)
           configs = [
@@ -149,8 +166,10 @@ jobs:
               except Exception as e:
                   print(f"[INT8] lỗi, bỏ qua: {e!r}")
 
-          lines = ["## Kết quả tốc độ (CPU, %d threads)" % threads, "",
+          lines = ["## Kết quả tốc độ (CPU, %d threads được chọn)" % threads, "",
                    f"Nạp model: {load_s:.1f}s (chỉ tốn 1 lần)", "",
+                   "Đo thread (câu ngắn, 8 bước, không cfg): " +
+                   ", ".join(f"{n}t={e:.1f}s" for n, e, _ in sweep), "",
                    "| Cấu hình | step | cfg | Thời gian (s) | Audio (s) | RTF | model (s) | vocoder (s) |",
                    "|---|---|---|---|---|---|---|---|"]
           for r in rows:
