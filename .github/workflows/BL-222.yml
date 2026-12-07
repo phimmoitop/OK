@@ -26,7 +26,7 @@ env:
   # ---- Giọng mẫu để clone ----
   REF_URL: "https://raw.githubusercontent.com/phimmoitop/OK/main/ttts.mp3"
   # >>> ĐIỀN transcript chính xác của giọng mẫu vào đây (thay cho __DIEN_REF_TEXT__) <<<
-  REF_TEXT: "__DIEN_REF_TEXT__"
+  REF_TEXT: "Bạn mô tả giúp mình, giọng khác ở chỗ nào được không, cảm ơn bạn nhé"
   # ---- Chia job song song: số job = (số cue // CUES_PER_JOB) + 1, tối đa MAX_PARTS ----
   # (<500 cue: 1 job | 500-999: 2 job | 1000-1499: 3 job | ...)
   CUES_PER_JOB: "500"
