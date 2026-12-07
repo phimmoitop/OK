@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       ref_text:
-        description: "Transcript chính xác của tts.mp3"
+        description: "Transcript chính xác của"
         required: true
         type: string
 
@@ -84,9 +84,7 @@ jobs:
               --text "$line" \
               --res-wav-path "../out/vizipvoice_$i.wav" 2>&1 | grep -E "Elapsed|Maximum resident|Error|error" || true
           done <<'EOF'
-          Xin chào các bạn, đây là giọng nói được nhân bản từ file mẫu. Hôm nay trời đẹp quá.
-          Anh ấy bước vào căn phòng tối, lặng lẽ nhìn quanh rồi khẽ thở dài, như thể đã chờ đợi khoảnh khắc này từ rất lâu.
-          Cô ta cười lạnh, nói rằng mọi chuyện chưa kết thúc đâu, rồi quay người bỏ đi.
+          Buổi sáng đầu đông ở vùng ven biển miền Trung, bầu trời mang một sắc xám nhạt dịu nhẹ, trải dài từ rặng phi lao rì rào đến tận đường chân trời mờ ảo. Minh thức dậy sớm hơn thường lệ, nghe tiếng sóng vỗ đều đặn vào bờ đá như nhịp thở chậm rãi của đất trời. Anh mở khung cửa gỗ cũ kỹ, hít một hơi thật sâu để cảm nhận cái lạnh se sắt đầu mùa pha lẫn vị mặn mòi của gió biển thổi qua những đồi cát trắng mịn.
           EOF
 
       - name: Upload samples
