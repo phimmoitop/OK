@@ -30,12 +30,12 @@ env:
   REF_TEXT: "Bạn mô tả giúp mình, giọng khác ở chỗ nào được không, cảm ơn bạn nhé"
   # ---- Chia job song song: số job = (số cue // CUES_PER_JOB) + 1, tối đa MAX_PARTS ----
   # (<500 cue: 1 job | 500-999: 2 job | 1000-1499: 3 job | ...)
-  CUES_PER_JOB: "100"
+  CUES_PER_JOB: "500"
   MAX_PARTS: "10"
   # ---- Cấu hình đã benchmark: 8 bước, không CFG, 2 luồng (RTF ~1.5 trên runner miễn phí) ----
   NUM_STEP: "8"
   GUIDANCE: "0.0"              # 0.0 = tắt classifier-free guidance (nhanh gấp đôi mỗi bước)
-  TTS_SPEED: "1.0"
+  TTS_SPEED: "1.1"
   TTS_SEED: "666"
   # ---- Hiệu năng mỗi job (đo thực tế: 1 tiến trình x 2 luồng nhanh hơn 4 luồng) ----
   TTS_PROCS: "1"
