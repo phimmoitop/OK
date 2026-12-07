@@ -27,7 +27,7 @@ jobs:
       LANG: "C.UTF-8"
       SLUG: ${{ inputs.slug }}
       PYTHONPATH: ${{ github.workspace }}/export
-      MODEL_DIR: "https://drive.google.com/drive/folders/1WLiUiTzlrIpEIhc3B1Gp9nP3tutTIoua?usp=sharing"
+      MODEL_DIR: "export"
 
       # ================= MODEL ĐÃ TRAIN (ĐIỀN LINK Ở ĐÂY) =================
       # Cách 1 (khuyên dùng): link THƯ MỤC "export" trên Google Drive
@@ -35,7 +35,7 @@ jobs:
       #   ví dụ: https://drive.google.com/drive/folders/XXXXXXXXXXXXXXXX
       # Cách 2: link FILE .zip của thư mục export (nén export thành export.zip rồi chia sẻ giống trên)
       #   ví dụ: https://drive.google.com/file/d/XXXXXXXXXXXXXXXX/view
-      MODEL_DRIVE_URL: "PASTE_LINK_DRIVE_VAO_DAY"
+      MODEL_DRIVE_URL: "https://drive.google.com/drive/folders/1WLiUiTzlrIpEIhc3B1Gp9nP3tutTIoua?usp=sharing"
       # Dự phòng khi Drive báo quá hạn mức tải: repo Hugging Face private "user/repo" (cần secret HF_TOKEN). Để trống nếu không dùng.
       MODEL_HF_REPO: ""
       # Đổi v1 -> v2 mỗi khi bạn train/export lại model, để runner tải bản mới thay vì dùng cache cũ.
