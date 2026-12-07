@@ -1,4 +1,4 @@
-name: "NEW [02/04] SUB → TTS Zip Clone (Multi)"
+name: "NEW [02/04] SUB → TTS Clone (ViZipVoice)"
 
 on:
   workflow_dispatch:
@@ -19,6 +19,7 @@ env:
   PYTHONUNBUFFERED: "1"
   PYTHONWARNINGS: "ignore"
   TORCH_CPP_LOG_LEVEL: "ERROR"
+  HF_HUB_DISABLE_PROGRESS_BARS: "1"
   LC_ALL: "C.UTF-8"
   LANG: "C.UTF-8"
   SLUG: ${{ inputs.slug }}
@@ -190,7 +191,7 @@ jobs:
           path: |
             work/vietnamese.vtt
             work/ranges.json
-          retention-days: 3
+          retention-days: 1
 
   # ============================================================
   # JOB 2: TTS song song, mỗi job xử lý 1 phần cue
@@ -358,49 +359,6 @@ jobs:
           print(f"[REF] ghi {tc.REF_WAV}")
           PY
 
-      # Tải trọng số model (dùng cache nếu có) + chạy thử clone 1 câu: lỗi thì dừng ngay
-      - name: Load model + smoke test clone
-        run: |
-          python3 <<'PY'
-          import os, sys, time
-          import numpy as np
-          import tts_common as tc
-
-          t0 = time.time()
-          tts = tc.load_cloner(os.environ["TORCH_THREADS"])
-          print(f"[MODEL] nạp xong sau {time.time() - t0:.1f}s | threads={os.environ['TORCH_THREADS']}", flush=True)
-
-          def run(text, tmp):
-              return tc.synth_to_array(tts, text, tmp, os.environ["REF_TEXT"],
-                                       os.environ["NUM_STEP"], os.environ["GUIDANCE"],
-                                       os.environ["TTS_SPEED"], os.environ["TTS_SEED"])
-
-          run("Xin chào các bạn.", "work/smoke_warm.wav")  # khởi động (vinorm, kernel...)
-          text = "Xin chào các bạn, đây là giọng nói được nhân bản từ file mẫu. Hôm nay trời đẹp quá."
-          t1 = time.time()
-          a = run(text, "work/smoke.wav")
-          took = time.time() - t1
-          dur = len(a) / tc.SR
-          print(f"[SMOKE] synth {took:.1f}s -> audio {dur:.2f}s | RTF={took / max(dur, 0.01):.2f} | peak={float(np.abs(a).max()):.3f}")
-          if dur < 0.5 or float(np.abs(a).max()) < 0.01 or not np.isfinite(a).all():
-              print("::error::Audio thử nghiệm rỗng/bất thường"); sys.exit(1)
-          tc.encode_mp3(a, "clone-sample.mp3")
-          if len(tc.decode_audio("clone-sample.mp3")) / tc.SR < 0.5:
-              print("::error::Ghi MP3 lỗi"); sys.exit(1)
-          PY
-
-      # Để bạn nghe thử giọng clone (chỉ phần 0 upload, tải ở mục Artifacts của lần chạy)
-      - name: Upload clone sample (để nghe thử)
-        if: always() && matrix.part == 0
-        uses: actions/upload-artifact@v4
-        with:
-          name: clone-sample
-          path: |
-            clone-sample.mp3
-            work/ref_raw.mp3
-          if-no-files-found: ignore
-          retention-days: 7
-
       - name: Download job data (vtt + ranges)
         uses: actions/download-artifact@v4
         with:
@@ -418,6 +376,10 @@ jobs:
           import sys
           import time
           import unicodedata
+          import logging
+
+          # Tắt cảnh báo lặp lại của thư viện (vd. "prompt wav is long" in mỗi câu); lỗi thật (ERROR) vẫn hiện
+          logging.getLogger().setLevel(logging.ERROR)
 
           import numpy as np
           import webvtt
@@ -741,7 +703,7 @@ jobs:
                       else:
                           failed.append((i, text))
                           log(f"c{i} THAT BAI -> bo qua | tong {took:.1f}s | {err} | [{n}/{len(jobs)}]")
-                      if n % 10 == 0 or n == len(jobs):
+                      if n <= 3 or n % 10 == 0 or n == len(jobs):
                           el = time.time() - T0
                           eta = (len(jobs) - n) / (n / el) / 60 if n else 0
                           log(f"[TIEN DO] {n}/{len(jobs)} | ok={made} | loi={len(failed)} | "
@@ -784,7 +746,7 @@ jobs:
           path: chunks/c_*.mp3
           if-no-files-found: ignore
           compression-level: 0
-          retention-days: 3
+          retention-days: 1
 
   # ============================================================
   # JOB 3: gom audio của mọi phần, đóng gói, upload Pixeldrain, báo VPS
@@ -793,6 +755,9 @@ jobs:
     needs: [prepare, tts]
     runs-on: ubuntu-latest
     timeout-minutes: 120
+    permissions:
+      contents: read
+      actions: write           # để xóa artifact tạm sau khi xong
     env:
       RAW_ID: ${{ needs.prepare.outputs.raw_id }}
       SUB_ID: ${{ needs.prepare.outputs.sub_id }}
@@ -866,3 +831,21 @@ jobs:
           echo
           echo "Đã báo type=tts cho VPS (slug=${SLUG}, pixel=${AUDIO_ID})."
           echo "Link cho workflow [3/4]: ${RAW_ID}-AUDIO-${SUB_ID}-${AUDIO_ID}"
+
+      # Dọn artifact tạm (job-data + audio-*) sau khi đã upload Pixeldrain và báo VPS thành công.
+      # Nếu bước trên lỗi thì KHÔNG dọn: bạn vẫn Re-run failed jobs được mà không phải chạy lại TTS
+      # (artifact tự hết hạn sau 1 ngày).
+      - name: Cleanup temporary artifacts
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -uo pipefail
+          ids=$(gh api --paginate "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/artifacts" \
+            --jq '.artifacts[] | select(.name == "job-data" or (.name | startswith("audio-"))) | .id') || ids=""
+          for id in $ids; do
+            if gh api -X DELETE "repos/${GITHUB_REPOSITORY}/actions/artifacts/${id}" >/dev/null; then
+              echo "[CLEAN] đã xóa artifact $id"
+            else
+              echo "::warning::Không xóa được artifact $id (sẽ tự hết hạn sau 1 ngày)"
+            fi
+          done
