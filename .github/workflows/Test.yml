@@ -11,7 +11,7 @@ on:
         description: "Câu cần sinh"
         required: false
         type: string
-        default: "Từ nhỏ, Minh đã nghe ông nội kể rất nhiều về thung lũng gió cát nằm sâu phía tây dãy núi đá vôi. Người ta đồn rằng ở đó có những ngôi nhà cổ làm bằng đá ong, những vườn cam trĩu quả ngọt lịm và một dòng suối ngầm trong vắt chảy xuyên qua lòng đất, phát ra âm thanh lách tách vui tai mỗi khi đêm xuống. Dù đã đi qua nhiều vùng đất, từ những khu phố nhộn nhịp đến những bản làng cheo leo trên sườn đồi, Minh vẫn luôn ấp ủ ước mơ đặt chân tới nơi ấy ít nhất một lần trong đời."
+        default: "Từ nhỏ, Minh và Vi đã nghe ông nội kể rất nhiều về thung lũng gió cát nằm sâu phía tây dãy núi đá vôi. Người ta đồn rằng ở đó có những ngôi nhà cổ làm bằng đá ong, những vườn cam trĩu quả ngọt lịm và một dòng suối ngầm trong vắt chảy xuyên qua lòng đất, phát ra âm thanh lách tách vui tai mỗi khi đêm xuống. Dù đã đi qua nhiều vùng đất, từ những khu phố nhộn nhịp đến những bản làng cheo leo trên sườn đồi, Minh vẫn luôn ấp ủ ước mơ đặt chân tới nơi ấy ít nhất một lần trong đời."
       try_int8:
         description: "Thử thêm lượng tử hóa int8 (thử nghiệm)"
         required: false
@@ -38,7 +38,7 @@ jobs:
           path: |
             ~/.cache/pip
             ~/.cache/huggingface
-          key: vizipvoice-test-v2
+          key: vizipvoice-test-v3
 
       - name: Install
         run: |
@@ -47,8 +47,8 @@ jobs:
             torch==2.5.1 torchaudio==2.5.1 --index-url https://download.pytorch.org/whl/cpu
           git clone -q --depth 1 https://github.com/iamdinhthuan/ViZipvoice.git
           cd ViZipvoice
-          # bỏ torch/torchaudio (đã cài bản CPU) và gradio/tensorboard (không cần khi infer)
-          grep -v -i -E '^(torch|torchaudio|gradio|tensorboard)([=<>~ ]|$)' requirements.txt > /tmp/req.txt
+          # bỏ torch/torchaudio (đã cài bản CPU) và gradio (không cần khi infer); GIỮ tensorboard vì torch.utils.tensorboard được import
+          grep -v -i -E '^(torch|torchaudio|gradio)([=<>~ ]|$)' requirements.txt > /tmp/req.txt
           python -m pip install --disable-pip-version-check -r /tmp/req.txt
           python -m pip install --disable-pip-version-check av soundfile
 
