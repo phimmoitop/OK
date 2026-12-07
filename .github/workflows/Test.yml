@@ -1,12 +1,22 @@
-name: "TEST ViZipVoice clone"
+name: "TEST ViZipVoice clone (speed)"
 
 on:
   workflow_dispatch:
     inputs:
       ref_text:
-        description: "Transcript chính xác của"
+        description: "Transcript chính xác của file mẫu"
         required: true
         type: string
+      text:
+        description: "Câu cần sinh"
+        required: false
+        type: string
+        default: "Từ nhỏ, Minh đã nghe ông nội kể rất nhiều về thung lũng gió cát nằm sâu phía tây dãy núi đá vôi. Người ta đồn rằng ở đó có những ngôi nhà cổ làm bằng đá ong, những vườn cam trĩu quả ngọt lịm và một dòng suối ngầm trong vắt chảy xuyên qua lòng đất, phát ra âm thanh lách tách vui tai mỗi khi đêm xuống. Dù đã đi qua nhiều vùng đất, từ những khu phố nhộn nhịp đến những bản làng cheo leo trên sườn đồi, Minh vẫn luôn ấp ủ ước mơ đặt chân tới nơi ấy ít nhất một lần trong đời."
+      try_int8:
+        description: "Thử thêm lượng tử hóa int8 (thử nghiệm)"
+        required: false
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -28,26 +38,25 @@ jobs:
           path: |
             ~/.cache/pip
             ~/.cache/huggingface
-          key: vizipvoice-test-v1
+          key: vizipvoice-test-v2
 
       - name: Install
         run: |
           set -eux
           python -m pip install --disable-pip-version-check \
             torch==2.5.1 torchaudio==2.5.1 --index-url https://download.pytorch.org/whl/cpu
-          git clone -q https://github.com/iamdinhthuan/ViZipvoice.git
+          git clone -q --depth 1 https://github.com/iamdinhthuan/ViZipvoice.git
           cd ViZipvoice
-          # torch/torchaudio đã cài bản CPU ở trên, bỏ khỏi requirements để không bị ghi đè
-          grep -v -i -E '^(torch|torchaudio)([=<>~ ]|$)' requirements.txt > /tmp/req.txt
+          # bỏ torch/torchaudio (đã cài bản CPU) và gradio/tensorboard (không cần khi infer)
+          grep -v -i -E '^(torch|torchaudio|gradio|tensorboard)([=<>~ ]|$)' requirements.txt > /tmp/req.txt
           python -m pip install --disable-pip-version-check -r /tmp/req.txt
+          python -m pip install --disable-pip-version-check av soundfile
 
       - name: Prepare reference
         run: |
           set -eux
           mkdir -p out
           curl -fL --retry 5 "$REF_URL" -o ref_raw.mp3
-          # wav mono 24 kHz, giữ nguyên độ dài, không cắt/chuẩn hóa (runner không có ffmpeg -> dùng PyAV)
-          python -m pip install --disable-pip-version-check av soundfile
           python3 - <<'PY'
           import av, numpy as np, soundfile as sf
           c = av.open("ref_raw.mp3")
@@ -67,25 +76,90 @@ jobs:
           sf.write("prompt.wav", a, 24000, subtype="PCM_16")
           PY
 
-      - name: Synthesize test sentences
+      - name: Benchmark (nạp model 1 lần, thử nhiều cấu hình)
         env:
           REF_TEXT: ${{ inputs.ref_text }}
+          TEXT: ${{ inputs.text }}
+          TRY_INT8: ${{ inputs.try_int8 }}
         run: |
           set -eu
+          export THREADS="$(nproc)"
+          export OMP_NUM_THREADS="$THREADS" MKL_NUM_THREADS="$THREADS"
+          echo "CPU threads: $THREADS"
           cd ViZipvoice
           export PYTHONPATH="$PWD:${PYTHONPATH:-}"
-          i=0
-          while IFS= read -r line; do
-            i=$((i+1))
-            echo "=== câu $i ==="
-            /usr/bin/time -v python3 -m zipvoice.bin.infer_vizipvoice \
-              --prompt-wav ../prompt.wav \
-              --prompt-text "$REF_TEXT" \
-              --text "$line" \
-              --res-wav-path "../out/vizipvoice_$i.wav" 2>&1 | grep -E "Elapsed|Maximum resident|Error|error" || true
-          done <<'EOF'
-          Buổi sáng đầu đông ở vùng ven biển miền Trung, bầu trời mang một sắc xám nhạt dịu nhẹ, trải dài từ rặng phi lao rì rào đến tận đường chân trời mờ ảo. Minh thức dậy sớm hơn thường lệ, nghe tiếng sóng vỗ đều đặn vào bờ đá như nhịp thở chậm rãi của đất trời. Anh mở khung cửa gỗ cũ kỹ, hít một hơi thật sâu để cảm nhận cái lạnh se sắt đầu mùa pha lẫn vị mặn mòi của gió biển thổi qua những đồi cát trắng mịn.
-          EOF
+          python3 - <<'PY'
+          import copy, os, time, logging
+          import torch, torch.nn as nn
+          from zipvoice.vizipvoice import ViZipVoiceTTS
+
+          logging.basicConfig(level=logging.WARNING)
+          threads = int(os.environ["THREADS"])
+          prompt_wav = "../prompt.wav"
+          prompt_text = os.environ["REF_TEXT"]
+          text = os.environ["TEXT"]
+
+          t0 = time.time()
+          tts = ViZipVoiceTTS(device="cpu", use_fp16=False, num_threads=threads)
+          load_s = time.time() - t0
+          print(f"[LOAD] {load_s:.1f}s, torch threads={torch.get_num_threads()}", flush=True)
+
+          # warm-up: khởi tạo vinorm, kernel... để không tính vào thời gian đo
+          tts.synthesize(prompt_wav=prompt_wav, prompt_text=prompt_text,
+                         text="Xin chào các bạn.", output_path="../out/warmup.wav",
+                         num_step=4, guidance_scale=0.0)
+
+          # (tên, num_step, guidance_scale)
+          configs = [
+              ("A_goc_16step_cfg1.0", 16, 1.0),
+              ("B_12step_cfg1.0",     12, 1.0),
+              ("C_8step_cfg1.0",       8, 1.0),
+              ("D_16step_no_cfg",     16, 0.0),
+              ("E_8step_no_cfg",       8, 0.0),
+          ]
+
+          rows = []
+          def run(name, num_step, cfg):
+              t = time.time()
+              m = tts.synthesize(prompt_wav=prompt_wav, prompt_text=prompt_text,
+                                 text=text, output_path=f"../out/{name}.wav",
+                                 num_step=num_step, guidance_scale=cfg)
+              el = time.time() - t
+              rows.append((name, num_step, cfg, el, m["wav_seconds"], m["rtf"],
+                           m.get("t_no_vocoder", 0.0), m.get("t_vocoder", 0.0)))
+              print(f"[{name}] {el:.1f}s | audio {m['wav_seconds']:.1f}s | RTF {m['rtf']:.2f}", flush=True)
+
+          for cfg_ in configs:
+              run(*cfg_)
+
+          if os.environ.get("TRY_INT8", "false").lower() == "true":
+              try:
+                  from torch.ao.quantization import quantize_dynamic
+                  orig = tts.model
+                  q = quantize_dynamic(copy.deepcopy(orig), {nn.Linear}, dtype=torch.qint8)
+                  n = sum(1 for m in q.modules() if "quantized" in type(m).__module__)
+                  print(f"[INT8] số layer đã lượng tử hóa: {n}", flush=True)
+                  if n > 0:
+                      tts.model = q
+                      run("F_int8_8step_no_cfg", 8, 0.0)
+                      run("G_int8_8step_cfg1.0", 8, 1.0)
+                      tts.model = orig
+                  else:
+                      print("[INT8] bỏ qua: không layer nào được lượng tử hóa")
+              except Exception as e:
+                  print(f"[INT8] lỗi, bỏ qua: {e!r}")
+
+          lines = ["## Kết quả tốc độ (CPU, %d threads)" % threads, "",
+                   f"Nạp model: {load_s:.1f}s (chỉ tốn 1 lần)", "",
+                   "| Cấu hình | step | cfg | Thời gian (s) | Audio (s) | RTF | model (s) | vocoder (s) |",
+                   "|---|---|---|---|---|---|---|---|"]
+          for r in rows:
+              lines.append(f"| {r[0]} | {r[1]} | {r[2]} | {r[3]:.1f} | {r[4]:.1f} | {r[5]:.2f} | {r[6]:.1f} | {r[7]:.1f} |")
+          out = "\n".join(lines)
+          print(out)
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as f:
+              f.write(out + "\n")
+          PY
 
       - name: Upload samples
         if: always()
