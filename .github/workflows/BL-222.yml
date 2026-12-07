@@ -39,7 +39,7 @@ env:
   TTS_SEED: "666"
   # ---- Hiệu năng mỗi job (đo thực tế: 1 tiến trình x 2 luồng nhanh hơn 4 luồng) ----
   TTS_PROCS: "1"
-  TORCH_THREADS: "4"
+  TORCH_THREADS: "2"
   TTS_MIN_AVAIL_MB: "3000"     # RAM trống < ngưỡng này thì worker đã phình sẽ khởi động lại
   TTS_MAX_RSS_MB: "6000"       # 1 worker vượt mức này thì khởi động lại bất kể RAM trống
   # ---- Xử lý câu ----
