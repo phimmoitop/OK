@@ -25,7 +25,7 @@ env:
   SLUG: ${{ inputs.slug }}
   PYTHONPATH: ${{ github.workspace }}:${{ github.workspace }}/ViZipvoice
   # ---- Giọng mẫu để clone ----
-  REF_URL: "https://raw.githubusercontent.com/phimmoitop/OK/main/ttts.mp3"
+  REF_URL: "https://raw.githubusercontent.com/phimmoitop/OK/main/tts.mp3"
   # >>> ĐIỀN transcript chính xác của giọng mẫu vào đây (thay cho __DIEN_REF_TEXT__) <<<
   REF_TEXT: "Bạn mô tả giúp mình, giọng khác ở chỗ nào được không, cảm ơn bạn nhé"
   # ---- Chia job song song: số job = (số cue // CUES_PER_JOB) + 1, tối đa MAX_PARTS ----
