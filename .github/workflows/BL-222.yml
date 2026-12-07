@@ -30,7 +30,7 @@ env:
   REF_TEXT: "Bạn mô tả giúp mình, giọng khác ở chỗ nào được không, cảm ơn bạn nhé"
   # ---- Chia job song song: số job = (số cue // CUES_PER_JOB) + 1, tối đa MAX_PARTS ----
   # (<500 cue: 1 job | 500-999: 2 job | 1000-1499: 3 job | ...)
-  CUES_PER_JOB: "500"
+  CUES_PER_JOB: "100"
   MAX_PARTS: "10"
   # ---- Cấu hình đã benchmark: 8 bước, không CFG, 2 luồng (RTF ~1.5 trên runner miễn phí) ----
   NUM_STEP: "8"
@@ -38,7 +38,7 @@ env:
   TTS_SPEED: "1.0"
   TTS_SEED: "666"
   # ---- Hiệu năng mỗi job (đo thực tế: 1 tiến trình x 2 luồng nhanh hơn 4 luồng) ----
-  TTS_PROCS: "1"
+  TTS_PROCS: "2"
   TORCH_THREADS: "2"
   TTS_MIN_AVAIL_MB: "3000"     # RAM trống < ngưỡng này thì worker đã phình sẽ khởi động lại
   TTS_MAX_RSS_MB: "6000"       # 1 worker vượt mức này thì khởi động lại bất kể RAM trống
