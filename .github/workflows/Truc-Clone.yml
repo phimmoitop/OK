@@ -35,11 +35,11 @@ jobs:
       TTS_CLONE: "1"               # 1 = dùng clone (rơi về Trúc Ly khi lỗi) | 0 = chỉ dùng Trúc Ly
       TTS_CLONE_URL: "https://raw.githubusercontent.com/phimmoitop/OK/main/tts.mp3"
       # SỬA DÒNG NÀY: gõ đúng lời đang đọc trong file tts.mp3 (hoặc điền ở ô ref_text khi chạy)
-      TTS_CLONE_REF_TEXT_DEFAULT: "Bạn mô tả giúp mình, giọng khác ở chỗ nào được không, cảm ơn bạn nhé."
+      TTS_CLONE_REF_TEXT_DEFAULT: "Nội dung chính xác của file tts.mp3 ở đây."
       TTS_CLONE_REF_SECONDS: "12"  # chỉ lấy tối đa N giây đầu của file mẫu
       TTS_CLONE_FALLBACK: "1"      # 1 = câu clone lỗi thì dùng Trúc Ly | 0 = tính là lỗi luôn
       # ---- Cấu hình chung ----
-      TTS_MAX_CHARS: "250"
+      TTS_MAX_CHARS: "200"
       TTS_GAP_MS: "120"
       TTS_ERROR_RATIO: "0.1"
       TTS_LOWER: "0"
@@ -291,45 +291,86 @@ jobs:
 
           # ---------------- Voice clone helpers ----------------
           def _accepts(fn, name):
-              """Hàm có nhận tham số `name` không (hoặc có **kwargs)."""
+              """Chỉ tính tham số được KHAI BÁO rõ ràng (không tin **kwargs, vì kwargs bị bỏ qua âm thầm)."""
               try:
-                  ps = inspect.signature(fn).parameters
+                  return name in inspect.signature(fn).parameters
               except (TypeError, ValueError):
-                  return True
-              return name in ps or any(p.kind == p.VAR_KEYWORD for p in ps.values())
+                  return False
+
+
+          def median_f0(a, sr=SR, fmin=70, fmax=400):
+              """Ước lượng cao độ trung vị (Hz) bằng tự tương quan. 0.0 nếu không đo được."""
+              a = np.asarray(a, dtype=np.float32).reshape(-1)[::2]
+              sr = sr // 2
+              n, hop = int(0.04 * sr), int(0.02 * sr)
+              if len(a) < n * 3:
+                  return 0.0
+              starts = list(range(0, len(a) - n, hop))
+              rms = np.array([np.sqrt(np.mean(a[s:s + n] ** 2)) for s in starts])
+              gmax = float(rms.max()) if rms.size else 0.0
+              if gmax <= 0:
+                  return 0.0
+              lo, hi = int(sr / fmax), int(sr / fmin)
+              f0s = []
+              for s, e in zip(starts, rms):
+                  if e < 0.15 * gmax:
+                      continue
+                  fr = a[s:s + n] - np.mean(a[s:s + n])
+                  X = np.fft.rfft(fr, 2 * n)
+                  ac = np.fft.irfft(X * np.conj(X))[:n]
+                  if ac[0] <= 0:
+                      continue
+                  ac = ac / ac[0]
+                  k = lo + int(np.argmax(ac[lo:hi]))
+                  if ac[k] > 0.5:
+                      f0s.append(sr / k)
+              return float(np.median(f0s)) if len(f0s) >= 5 else 0.0
 
 
           def clone_strategies(tts, ref_path, ref_text):
-              """Liệt kê các cách gọi clone mà phiên bản vieneu đang cài có thể hỗ trợ."""
+              """Các cách gọi clone, xếp theo độ tin cậy (cách dùng tham số khai báo thật đứng đầu)."""
               infer = tts.infer
               out = []
 
-              # Cách 1: mã hoá file mẫu 1 lần, dùng lại cho mọi câu (nhanh nhất)
+              # 1) ref_audio= : tham số khai báo thật trong infer()
+              if _accepts(infer, "ref_audio"):
+                  out.append(("ref_audio", lambda t: infer(text=t, ref_audio=ref_path)))
+                  if ref_text:
+                      # ref_text đi qua **kwargs, có thể bị bỏ qua; vẫn thử vì có bản dùng được
+                      out.append(("ref_audio+ref_text", lambda t: infer(text=t, ref_audio=ref_path, ref_text=ref_text)))
+
+              # 2) Đăng ký giọng clone vào danh sách giọng rồi gọi voice=tên
+              if hasattr(tts, "add_voice"):
+                  attempts = []
+                  if ref_text:
+                      attempts.append(("pos+text", lambda: tts.add_voice("clone_ref", ref_path, ref_text)))
+                      attempts.append(("kw+text", lambda: tts.add_voice(name="clone_ref", ref_audio=ref_path, ref_text=ref_text)))
+                  attempts.append(("pos", lambda: tts.add_voice("clone_ref", ref_path)))
+                  attempts.append(("kw", lambda: tts.add_voice(name="clone_ref", ref_audio=ref_path)))
+                  for tag, reg in attempts:
+                      try:
+                          reg()
+                          out.append((f"add_voice[{tag}]", lambda t: infer(text=t, voice="clone_ref")))
+                          break
+                      except Exception as e:
+                          print(f"[CLONE] add_voice[{tag}] loi: {e!r}", flush=True)
+
+              # 3) encode_reference -> voice=codes (kém tin cậy nhất, chỉ dùng khi các cách trên hỏng)
               if hasattr(tts, "encode_reference"):
-                  codes = None
                   try:
                       codes = tts.encode_reference(ref_path)
+                      if codes is not None:
+                          out.append(("voice=codes", lambda t, c=codes: infer(text=t, voice=c)))
                   except Exception as e:
                       print(f"[CLONE] encode_reference loi: {e!r}", flush=True)
-                  if codes is not None:
-                      if ref_text and _accepts(infer, "ref_codes"):
-                          out.append(("ref_codes+text",
-                                      lambda t, c=codes: infer(text=t, ref_codes=c, ref_text=ref_text)))
-                      if _accepts(infer, "voice"):
-                          out.append(("voice=codes", lambda t, c=codes: infer(text=t, voice=c)))
-
-              # Cách 2: truyền thẳng file audio mẫu
-              if _accepts(infer, "ref_audio"):
-                  if ref_text:
-                      out.append(("ref_audio+text",
-                                  lambda t: infer(text=t, ref_audio=ref_path, ref_text=ref_text)))
-                  out.append(("ref_audio", lambda t: infer(text=t, ref_audio=ref_path)))
               return out
 
 
           def pick_clone(tts, sr, ref_path, ref_text, preferred=None):
-              """Thử từng cách clone bằng 1 câu ngắn, trả về (fn, tên) của cách đầu tiên chạy ổn."""
-              test = "Xin chào các bạn, đây là bài thử nghiệm giọng đọc."
+              """Thử từng cách; chỉ nhận cách cho ra giọng có cao độ gần file mẫu (cùng giới tính)."""
+              test = "Xin chào các bạn, đây là bài thử nghiệm giọng đọc, hôm nay trời rất đẹp."
+              ref_f0 = median_f0(decode_audio(ref_path))
+              print(f"[CLONE] cao do file mau: {ref_f0:.0f} Hz", flush=True)
               strategies = clone_strategies(tts, ref_path, ref_text)
               if preferred:
                   strategies.sort(key=lambda x: 0 if x[0] == preferred else 1)
@@ -339,9 +380,18 @@ jobs:
                       a = to_sr44(fn(test), sr)
                       dur = len(a) / SR
                       peak = float(np.abs(a).max()) if a.size else 0.0
-                      print(f"[CLONE] thu '{name}': {dur:.2f}s, peak={peak:.3f}", flush=True)
-                      if 1.0 <= dur <= 15.0 and peak >= 0.01:
-                          return fn, name, a
+                      f0 = median_f0(a)
+                      print(f"[CLONE] thu '{name}': {dur:.2f}s, peak={peak:.3f}, cao do={f0:.0f} Hz", flush=True)
+                      if not (1.0 <= dur <= 15.0 and peak >= 0.01):
+                          continue
+                      if ref_f0 > 0 and f0 > 0:
+                          ratio = f0 / ref_f0
+                          if not (0.8 <= ratio <= 1.25):
+                              print(f"[CLONE] '{name}' LOAI: cao do lech {ratio:.2f}x so voi file mau (khong giong giong mau)", flush=True)
+                              continue
+                      else:
+                          print(f"[CLONE] '{name}': khong do duoc cao do, khong kiem tra duoc", flush=True)
+                      return fn, name, a
                   except Exception as e:
                       print(f"[CLONE] '{name}' loi: {e!r}", flush=True)
               return None, None, None
@@ -446,6 +496,11 @@ jobs:
           except Exception as e:
               print("[API] khong lay duoc signature:", repr(e))
           print("[API] methods lien quan:", [m for m in dir(tts) if any(k in m.lower() for k in ("ref", "clone", "encode", "voice"))])
+          for _m in ("add_voice", "encode_reference", "_enroll_reference", "_resolve_ref_voice"):
+              try:
+                  print(f"[API] {_m}{inspect.signature(getattr(tts, _m))}")
+              except Exception as e:
+                  print(f"[API] {_m}: {e!r}")
 
           # 1) Smoke test giọng preset (bắt buộc phải chạy được)
           t1 = time.time()
