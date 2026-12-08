@@ -11,11 +11,6 @@ on:
         description: "slug"
         required: true
         type: string
-      ref_text:
-        description: "(tuỳ chọn) Lời chính xác của file mẫu clone, để trống = dùng giá trị trong env"
-        required: false
-        default: ""
-        type: string
 
 permissions:
   contents: read
@@ -34,8 +29,8 @@ jobs:
       # ---- Giọng clone ----
       TTS_CLONE: "1"               # 1 = dùng clone (rơi về Trúc Ly khi lỗi) | 0 = chỉ dùng Trúc Ly
       TTS_CLONE_URL: "https://raw.githubusercontent.com/phimmoitop/OK/main/tts.mp3"
-      # SỬA DÒNG NÀY: gõ đúng lời đang đọc trong file tts.mp3 (hoặc điền ở ô ref_text khi chạy)
-      TTS_CLONE_REF_TEXT_DEFAULT: "Nội dung chính xác của file tts.mp3 ở đây."
+      # Lời chính xác của file tts.mp3
+      TTS_CLONE_REF_TEXT: "Bạn mô tả giúp mình, giọng khác ở chỗ nào được không, cảm ơn bạn nhé"
       TTS_CLONE_REF_SECONDS: "12"  # chỉ lấy tối đa N giây đầu của file mẫu
       TTS_CLONE_FALLBACK: "1"      # 1 = câu clone lỗi thì dùng Trúc Ly | 0 = tính là lỗi luôn
       # ---- Cấu hình chung ----
@@ -255,9 +250,7 @@ jobs:
               tts = Vieneu()
               sr = int(getattr(tts, "sample_rate", 0) or 24000)
               pairs = _voice_pairs(tts)
-              print(f"[VIENEU] sample_rate={sr} | {len(pairs)} giong:", flush=True)
-              for label, vid in pairs:
-                  print(f"    - {label}  (id={vid})", flush=True)
+              print(f"[VIENEU] sample_rate={sr}", flush=True)
 
               target = _norm(want_voice)
               chosen = None
@@ -423,28 +416,19 @@ jobs:
           can_upload=$(jq -r '.can_upload // true' /tmp/pd_user.json)
           echo "Pixeldrain user: $(jq -r '.username' /tmp/pd_user.json) | can_upload=$can_upload"
           [ "$can_upload" != "false" ] || { echo '::error::Tài khoản Pixeldrain chưa được phép upload (cần xác minh email)'; exit 1; }
-          mkdir -p work chunks dl samples
+          mkdir -p work chunks dl
 
       # ============================================================
       # CHUẨN BỊ FILE MẪU CLONE (tải từ GitHub, cắt, đổi sang WAV)
       # ============================================================
       - name: Prepare clone reference
         if: env.TTS_CLONE == '1'
-        env:
-          REF_TEXT_INPUT: ${{ inputs.ref_text }}
         run: |
           set -euo pipefail
           curl -fsSL --retry 5 --retry-delay 3 --retry-all-errors "$TTS_CLONE_URL" -o ref_raw.mp3
           ls -l ref_raw.mp3
 
-          # Lời của file mẫu: ưu tiên ô nhập khi chạy, không có thì dùng giá trị trong env
-          REF_TEXT="${REF_TEXT_INPUT:-$TTS_CLONE_REF_TEXT_DEFAULT}"
-          printf '%s' "$REF_TEXT" > ref_text.txt
-          echo "[REF_TEXT] $(cat ref_text.txt)"
-          case "$REF_TEXT" in
-            "Nội dung chính xác của file tts.mp3 ở đây."*)
-              echo "::warning::Bạn chưa sửa TTS_CLONE_REF_TEXT_DEFAULT. Clone sẽ chạy không có ref_text nên chất lượng có thể kém." ;;
-          esac
+          printf '%s' "$TTS_CLONE_REF_TEXT" > ref_text.txt
 
           python3 <<'PY'
           import os
@@ -476,72 +460,6 @@ jobs:
           tc.write_wav(a, "ref.wav")
           PY
           ls -l ref.wav
-
-      # Tải model + chạy thử: Trúc Ly (bắt buộc OK) + clone (không OK thì dùng Trúc Ly)
-      - name: Load VieNeu + smoke test TTS
-        run: |
-          python3 <<'PY'
-          import os, sys, time
-          import numpy as np
-          import tts_common as tc
-
-          t0 = time.time()
-          print("[MODEL] loading VieNeu ...", flush=True)
-          tts, voice, sr, label = tc.load_tts(os.environ["TTS_VOICE"])
-          print(f"[MODEL] loaded in {time.time() - t0:.1f}s | voice={label}")
-
-          import inspect
-          try:
-              print("[API] infer signature:", inspect.signature(tts.infer))
-          except Exception as e:
-              print("[API] khong lay duoc signature:", repr(e))
-          print("[API] methods lien quan:", [m for m in dir(tts) if any(k in m.lower() for k in ("ref", "clone", "encode", "voice"))])
-          for _m in ("add_voice", "encode_reference", "_enroll_reference", "_resolve_ref_voice"):
-              try:
-                  print(f"[API] {_m}{inspect.signature(getattr(tts, _m))}")
-              except Exception as e:
-                  print(f"[API] {_m}: {e!r}")
-
-          # 1) Smoke test giọng preset (bắt buộc phải chạy được)
-          t1 = time.time()
-          raw = tts.infer(text="Xin chào các bạn, đây là bài thử nghiệm giọng đọc.", voice=voice)
-          a = tc.to_sr44(raw, sr)
-          dur = len(a) / tc.SR
-          print(f"[SMOKE] Truc Ly synth {time.time() - t1:.1f}s -> audio {dur:.2f}s | peak={float(np.abs(a).max()):.3f}")
-          if dur < 0.5 or float(np.abs(a).max()) < 0.01:
-              print("::error::Audio thử nghiệm rỗng/bất thường"); sys.exit(1)
-          tc.encode_mp3(a, "samples/truc_ly_sample.mp3")
-          b = tc.decode_audio("samples/truc_ly_sample.mp3")
-          if len(b) / tc.SR < 0.5:
-              print("::error::Ghi MP3 lỗi"); sys.exit(1)
-
-          # 2) Smoke test clone (lỗi thì không dừng, chỉ báo và dùng Trúc Ly)
-          mode = ""
-          if os.environ.get("TTS_CLONE") == "1" and os.path.exists("ref.wav"):
-              ref_text = open("ref_text.txt", encoding="utf-8").read().strip()
-              if ref_text.startswith("Nội dung chính xác của file tts.mp3"):
-                  ref_text = ""
-              fn, name, ca = tc.pick_clone(tts, sr, "ref.wav", ref_text)
-              if fn is None:
-                  print("::warning::Clone không chạy được với phiên bản vieneu này, sẽ dùng toàn bộ Trúc Ly")
-              else:
-                  mode = name
-                  tc.encode_mp3(ca, "samples/clone_sample.mp3")
-                  print(f"[CLONE] OK, dung cach '{name}' | mau: samples/clone_sample.mp3")
-          else:
-              print("[CLONE] tat hoac khong co ref.wav -> chi dung Truc Ly")
-          open("clone_mode.txt", "w").write(mode)
-          PY
-
-      # Tải 2 file nghe thử (clone vs Trúc Ly) ở mục Artifacts của lần chạy
-      - name: Upload sample audio (để nghe so sánh)
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: voice-samples
-          path: samples/
-          if-no-files-found: ignore
-          retention-days: 7
 
       # ============================================================
       # TẢI {slug}-SUB.zip -> chỉ lấy vietnamese.vtt (cho TTS)
@@ -759,15 +677,10 @@ jobs:
               log("[VieNeu] loading model ...")
               TTS, VOICE, MODEL_SR, label = tc.load_tts(VOICE_NAME)
 
-              # Khởi tạo clone theo cách đã chạy ổn ở bước smoke test
-              mode = ""
-              if os.path.exists("clone_mode.txt"):
-                  mode = open("clone_mode.txt").read().strip()
-              if os.environ.get("TTS_CLONE") == "1" and mode and os.path.exists("ref.wav"):
+              # Chọn cách clone chạy ổn (tự kiểm tra bằng 1 câu ngắn)
+              if os.environ.get("TTS_CLONE") == "1" and os.path.exists("ref.wav"):
                   ref_text = open("ref_text.txt", encoding="utf-8").read().strip()
-                  if ref_text.startswith("Nội dung chính xác của file tts.mp3"):
-                      ref_text = ""
-                  fn, name, _ = tc.pick_clone(TTS, MODEL_SR, "ref.wav", ref_text, preferred=mode)
+                  fn, name, _ = tc.pick_clone(TTS, MODEL_SR, "ref.wav", ref_text)
                   if fn is not None:
                       CLONE_FN = fn
                       log(f"[CLONE] BAT: cach '{name}' | du phong: {label if CLONE_FALLBACK else 'tat'}")
