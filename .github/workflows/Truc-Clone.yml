@@ -35,11 +35,11 @@ jobs:
       TTS_CLONE: "1"               # 1 = dùng clone (rơi về Trúc Ly khi lỗi) | 0 = chỉ dùng Trúc Ly
       TTS_CLONE_URL: "https://raw.githubusercontent.com/phimmoitop/OK/main/tts.mp3"
       # SỬA DÒNG NÀY: gõ đúng lời đang đọc trong file tts.mp3 (hoặc điền ở ô ref_text khi chạy)
-      TTS_CLONE_REF_TEXT_DEFAULT: "Nội dung chính xác của file tts.mp3 ở đây."
+      TTS_CLONE_REF_TEXT_DEFAULT: "Bạn mô tả giúp mình, giọng khác ở chỗ nào được không, cảm ơn bạn nhé."
       TTS_CLONE_REF_SECONDS: "12"  # chỉ lấy tối đa N giây đầu của file mẫu
       TTS_CLONE_FALLBACK: "1"      # 1 = câu clone lỗi thì dùng Trúc Ly | 0 = tính là lỗi luôn
       # ---- Cấu hình chung ----
-      TTS_MAX_CHARS: "200"
+      TTS_MAX_CHARS: "250"
       TTS_GAP_MS: "120"
       TTS_ERROR_RATIO: "0.1"
       TTS_LOWER: "0"
